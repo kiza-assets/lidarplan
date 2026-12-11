@@ -31,6 +31,7 @@ struct ScanView: View {
     @EnvironmentObject private var store: ScanStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirmCancel = false
+    @State private var confirmFinish = false
     @State private var bigMap = false
     @State private var saveError: String?
 
@@ -75,6 +76,12 @@ struct ScanView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             session.stop()
+        }
+        .confirmationDialog("Contrôle du 0", isPresented: $confirmFinish, titleVisibility: .visible) {
+            Button("Viser le 0 d'abord", role: .cancel) {}
+            Button("Terminer quand même") { finishScan() }
+        } message: {
+            Text("Reviens au-dessus de ton 0 et vise-le avec la croix quelques secondes : l'écart mesuré dit de combien le scan a dérivé. Sans ce contrôle, les cotes du plan ne sont pas garanties.")
         }
         .confirmationDialog("Abandonner ce scan ?", isPresented: $confirmCancel, titleVisibility: .visible) {
             Button("Abandonner sans enregistrer", role: .destructive) {
@@ -138,7 +145,8 @@ struct ScanView: View {
     private var statsLine: String {
         let s = session.stats
         guard s.hasFloor else { return "Vise le sol et balaie lentement" }
-        return "Sol \(fr(s.floorArea, 1)) m² · emprise \(fr(s.footprintLength)) × \(fr(s.footprintWidth)) m"
+        let murs = s.wallArea >= 0.1 ? " · murs \(fr(s.wallArea, 1)) m²" : ""
+        return "Sol \(fr(s.floorArea, 1)) m² · emprise \(fr(s.footprintLength)) × \(fr(s.footprintWidth)) m" + murs
     }
 
     private var heightLine: String {
@@ -167,6 +175,10 @@ struct ScanView: View {
                             Text("Contrôle du 0 : écart \(frSigned(c.x * 1000, 0)) mm")
                                 .font(.caption.bold().monospacedDigit())
                                 .foregroundStyle(abs(c.x) <= 0.01 ? Color.green : Color.orange)
+                            if abs(c.x) > 0.01 {
+                                Text("Dérive > 1 cm : refais une boucle par les zones déjà scannées")
+                                    .font(.caption2).foregroundStyle(Color.orange)
+                            }
                         }
                     } else {
                         Text("Vise un repère puis « 0 ici »").font(.caption)
@@ -222,6 +234,7 @@ struct ScanView: View {
             VStack(spacing: 10) {
                 Menu {
                     Toggle("Tapis coloré (AR)", isOn: $session.showCarpet)
+                    Toggle("Tapis des murs (AR)", isOn: $session.showWallCarpet)
                     Toggle("Maillage ARKit", isOn: $session.showMesh)
                     if session.referencePoint != nil {
                         Button("Effacer le 0", role: .destructive) { session.clearReference() }
@@ -249,14 +262,11 @@ struct ScanView: View {
                 .background(.ultraThinMaterial, in: Circle())
 
                 Button {
-                    session.finish(into: store) { result in
-                        switch result {
-                        case .success:
-                            store.reload()
-                            dismiss()
-                        case .failure(let error):
-                            saveError = "Enregistrement impossible : \(error.localizedDescription)"
-                        }
+                    // Un 0 a été pris mais jamais revisé : sans ce contrôle, la dérive du scan reste inconnue.
+                    if session.referencePoint != nil && session.closure == nil && !session.sessionEnded {
+                        confirmFinish = true
+                    } else {
+                        finishScan()
                     }
                 } label: {
                     Text(session.sessionEnded ? "Réessayer" : "Terminer")
@@ -267,6 +277,18 @@ struct ScanView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)
+        }
+    }
+
+    private func finishScan() {
+        session.finish(into: store) { result in
+            switch result {
+            case .success:
+                store.reload()
+                dismiss()
+            case .failure(let error):
+                saveError = "Enregistrement impossible : \(error.localizedDescription)"
+            }
         }
     }
 

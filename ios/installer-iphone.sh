@@ -49,8 +49,13 @@ APP="$DD/Build/Products/Debug-iphoneos/LidarPlan.app"
 echo "Installation sur l'iPhone…"
 xcrun devicectl device install app --device "$UDID" "$APP" || exit 3
 echo "Lancement…"
-if ! xcrun devicectl device process launch --device "$UDID" "$BUNDLE"; then
-  echo "Installée, mais iOS bloque le lancement : sur l'iPhone, Réglages › Général › VPN et gestion de l'appareil"
-  echo "› ton Apple ID › Faire confiance, puis ouvre LidarPlan depuis l'écran d'accueil."
+if ! OUT=$(xcrun devicectl device process launch --device "$UDID" "$BUNDLE" 2>&1); then
+  if echo "$OUT" | grep -q "Locked"; then
+    echo "Installée. L'iPhone était verrouillé : déverrouille-le et ouvre LidarPlan depuis l'écran d'accueil."
+  else
+    echo "$OUT" | tail -3
+    echo "Installée, mais iOS bloque le lancement : sur l'iPhone, Réglages › Général › VPN et gestion de l'appareil"
+    echo "› ton Apple ID › Faire confiance, puis ouvre LidarPlan depuis l'écran d'accueil."
+  fi
 fi
 echo "Terminé."

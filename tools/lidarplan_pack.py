@@ -108,6 +108,15 @@ def summary(scan, meta, cible):
         f"Le 0 = {ref_txt}",
         f"Sol (5–95 %) : {lo:+.3f} à {hi:+.3f} m par rapport au 0 (écart {100 * (hi - lo):.0f} cm)",
     ]
+    if m.get("wallArea") is not None:
+        out.append(f"Murs et parois captés : {m['wallArea']:.1f} m² (cases de {round(100 * (m.get('wallCell') or 0))} cm, "
+                   f"{m.get('wallCellCount', 0)} cases)")
+    if m.get("closureDY") is not None:
+        dh = m.get("closureDH") or 0
+        out.append(f"Contrôle du 0 en fin de scan : {1000 * m['closureDY']:+.0f} mm en hauteur, {1000 * dh:.0f} mm à plat"
+                   + (" — dérive > 1 cm : cotes à vérifier au mètre ruban" if max(abs(m['closureDY']), dh) > 0.01 else ""))
+    elif m.get("referenceY") is not None:
+        out.append("Contrôle du 0 en fin de scan : non fait — dérive inconnue, cotes à vérifier au mètre ruban")
     if hi - lo >= 0.3:
         # Même règle que la visionneuse : cases douteuses écartées (sol à > 15 cm de la médiane des voisines),
         # cases de paroi comptées pour moitié.

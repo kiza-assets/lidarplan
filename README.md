@@ -1,10 +1,13 @@
-# LidarPlan — métré LiDAR à l'iPhone (bêta 0.2.1)
+# LidarPlan — métré LiDAR à l'iPhone (bêta 0.3)
 
 App iPhone qui scanne au LiDAR un sol, une fouille ou une pièce et en fait **un plan à l'échelle** :
 au lieu de garder des millions de points, chaque case de **10 cm** (ou 7 / 5 cm) garde le nombre de
 points et leur **position moyenne exacte**. Le fichier reste léger (`scan.json` : 1,0 Mo pour la fouille simulée en maille 10 cm, 0,9 Mo pour une
 salle de bain réelle en maille 5 cm) et les hauteurs restent
 précises au centimètre, même en maille de 10 cm. Le plan se dessine **en direct** pendant le scan.
+Depuis la 0.3, les **murs et les parois de la fouille** (surfaces raides) sont aussi gardés dans une grille fine
+de **2 cm**, avec leur orientation, pour analyser leur vraie forme : une paroi creusée dans la terre n'est jamais
+droite (biseau, bosses), et l'app ne la suppose pas plane.
 
 ```
 iPhone (scan + mini-carte + tapis AR)  →  .zip (AirDrop)  →  ordinateur  →  visionneuse (page web)
@@ -24,6 +27,8 @@ iPhone (scan + mini-carte + tapis AR)  →  .zip (AirDrop)  →  ordinateur  →
 | Repère rouge du 0 en AR ; contrôle de dérive en le revisant à la fin | Redressement automatique sur les murs |
 | Bouton « 0 ici », pause, maillage ARKit en option | Zone auto (sol sous un seuil), rectangle dessiné ou tout le relevé |
 | Fichiers : scan.json, points.ply, mesh.obj (murs/portes/fenêtres), floor.csv, preview.png | Vue 3D des cases et du trajet de l'iPhone |
+| **0.3** : murs et parois captés en cases de 2 cm ; **tapis bleu sur les murs** en AR (clair = à repasser) ; surface de murs captée | **0.3** : voir « Murs et parois (0.3) » ci-dessous |
+| **0.3** : en appuyant sur « Terminer », rappel de reviser le 0 pour mesurer la dérive ; alerte si elle dépasse 1 cm | |
 
 Démo de la visionneuse : `samples/viewer-demo/` (fouille simulée 3,30 × 6,00 m) — servir le dossier
 (`python3 -m http.server` dedans) puis ouvrir http://localhost:8000.
@@ -53,10 +58,11 @@ profondeur LiDAR, l'état du suivi et le nombre d'images intégrées. Le même j
 - **Banc « grande pièce »** (`ios/Bench/main.swift`) : pièce de 10 × 8 m, murs de 2,5 m, porte, fenêtre, fouille de
   6,00 × 3,30 × 1,15 m au milieu, maille 5 cm, 5 329 images (4,4 min de scan), sur Mac M2 Pro :
   - point 0 pris en 1,0 s à 0,9 mm près ;
-  - intégration 0,54 ms par image (budget 50 ms) ; analyse incrémentale de la grille 1,8 ms (complète : 5,4 ms),
-    image de la mini-carte 0,2 ms ;
+  - intégration 0,71 ms par image avec la grille des murs (0.3, budget 50 ms ; 0,54 ms sans les murs en 0.2) ;
+    analyse incrémentale de la grille 1,8 ms (complète : 5,4 ms), image de la mini-carte 0,2 ms (mesures 0.2) ;
   - tapis AR : seulement ~4 100 tuiles régénérées par mise à jour au lieu de 26 700 ;
-  - mémoire de la grille +21 Mo ; enregistrement 0,3 s (scan.json 10,7 Mo, points.ply 4,3 Mo) ;
+  - mémoire +73 Mo avec les murs (0.3 ; +21 Mo sans en 0.2) ; enregistrement 0,5 s (scan.json 23 Mo avec les murs,
+    10,7 Mo sans ; points.ply 4,3 Mo) ;
   - pièce mesurée **10,000 × 8,000 m**, fouille **5,992 × 3,289 m**, sols à 1,1–1,8 mm (95 % des cases).
 - **Moteur testé sur une fouille simulée** (trou 3,30 × 6,00 m, profondeur 1,15 m, fond en pente, bosse de 10 cm,
   bruit LiDAR réaliste, 258 images) : `ios/Tests/main.swift`.
@@ -68,6 +74,65 @@ profondeur LiDAR, l'état du suivi et le nombre d'images intégrées. Le même j
 
 ⚠ Ces chiffres viennent d'une **simulation à pose parfaite**. Sur le terrain, l'erreur dominante sera la dérive
 du suivi de l'iPhone sur la distance parcourue : c'est ce que le premier test réel doit mesurer.
+
+## Murs et parois (0.3)
+
+Une paroi creusée dans la terre n'est jamais droite : biseau, bosses, éboulis. La 0.3 ne la suppose donc pas
+plane. Elle garde la forme réelle et ne se sert d'une « paroi moyenne » que pour coter.
+
+**Sur l'iPhone**
+- Chaque point d'une surface raide (normale à moins de 30° de l'horizontale) va aussi dans une grille de
+  **2 cm**, avec son orientation. L'orientation est calculée sur un pixel de profondeur sur quatre.
+- Un **tapis bleu** se pose sur les murs déjà vus. Bleu clair : peu de points, à repasser. Bleu franc : bien vu.
+- La surface de murs captée s'affiche à côté de celle du sol.
+- En appuyant sur « Terminer » sans avoir revisé le 0, l'app propose de le viser d'abord : l'écart mesuré donne
+  la dérive du scan. Au-delà de 1 cm, elle conseille une boucle par les zones déjà scannées.
+
+**Dans la visionneuse**, carte « Fouille et parois » :
+- Bouton **Courbes** : courbes de niveau de la fouille tous les 10 cm, comme une carte de relief. Serrées,
+  la paroi est raide ; écartées, elle est en biseau.
+- Tableau des **coupes horizontales** : largeur × longueur du trou à chaque profondeur, au cm près. Si un côté
+  est trop peu couvert, la cote est marquée « non mesurable » plutôt qu'inventée.
+- **Pente des parois** par côté : min / médiane / max en degrés depuis la verticale, et recul du haut vers le bas.
+- **Plans moyens** de chaque mur et de chaque paroi : talus, et creux et bosses (p5 à p95 en cm).
+- Bouton **Murs** : plans moyens sur le plan, avec les cotes intérieures.
+- Une paroi **vue deux fois** à quelques cm d'écart (dérive du suivi) est signalée, jamais moyennée.
+- La coupe de l'outil « Mesurer » montre tous les points de la paroi le long du trait, surplomb compris, en plus
+  de la ligne du sol.
+- **Précision** : cotes au cm avec « ± dérive mesurée » si le 0 a été revisé, sinon « précision non contrôlée :
+  vérifier au mètre ruban ». Jamais de mm dans une cote.
+- Exports **DXF** (R12, en mm, calques COURBES, MURS, COTES, ZERO) et **SVG au 1:50** avec cartouche.
+- Analyse en 3,5 à 3,8 s pour un scan du banc de 80 m² (mesurée par `node tools/test_walls.mjs`).
+- Testée par node sur une fouille synthétique en biseau de 20° avec ±3 cm de bosses : coupes à ±3 cm, pentes
+  19,8–20,5°. Testée aussi sur les scans du banc : pièce 10,00 × 8,00 m, trou 6,00 × 3,30 m, et 6,01 × 3,30 m avec
+  3 cm de dérive. La mise en page n'a pas été vérifiée dans un vrai navigateur.
+
+Une paroi n'est gardée en cases de 2 cm que **vue à moins de 2,5 m**. Plus loin, elle reste mesurée par la
+grille du sol (barycentre par couche de 2 cm), que la visionneuse utilise aussi. Pour avoir les parois de la
+fouille en 2 cm, descendre dans le trou ou se pencher au bord : le tapis bleu montre ce qui est déjà pris.
+
+**Vérifié sur le banc 80 m²** (Mac M2 Pro, simulation à pose parfaite sauf mention) :
+- Murs en cases de 2 cm :
+  - +73 Mo de mémoire pour tout le scan ; pic du processus 127 Mo, rendu simulé compris ;
+  - `scan.json` 23 Mo ; enregistrement en 0,5 s ;
+  - les murs ajoutent **+26 %** au temps d'intégration d'une image, mesuré sur les mêmes images avec et sans.
+- 0,1 % des cases de mur sont du sol pris pour un mur ; 99,6 % des orientations sont justes.
+- Paroi moyenne de chaque mur et de chaque paroi de la fouille à **0,1 mm** du vrai plan.
+- Parois en biseau à 20°, 30° et 45° depuis la verticale : pente retrouvée à 0,1° près, avec le seuil livré.
+  Le seuil de 30° s'applique point par point sur des normales bruitées (bruit simulé : 4 mm + 0,3 % de la
+  distance) : c'est un tri statistique. Une paroi à 45° donne encore les trois quarts des cases d'une paroi
+  verticale (59 000 contre 77 000 pour les 4 parois du trou), le sol presque rien. Sur l'iPhone, la part gardée
+  dépendra du bruit réel du capteur (PROSPECTIF). Ce qui manque reste dans la grille du sol, que la visionneuse
+  lit aussi.
+- Terre bosselée de ±3 cm (avec biseau de 20°) : paroi moyenne à 1,5 mm près du vrai.
+- **Avec 3 cm de dérive du suivi injectée**, les parois moyennes se décalent jusqu'à **22 mm**. C'est la vraie
+  limite sur le terrain, d'où le contrôle du 0 et les cotes en « ± ».
+- Cases de 1 cm essayées et écartées (+295 Mo, `scan.json` de 85 Mo, sans gain sur les parois moyennes), comme
+  les cases de 5 cm (11 % de sol pris pour un mur) : essais pendant le développement, avant les derniers réglages,
+  sorties non conservées.
+
+PROSPECTIF : coût réel sur iPhone et justesse sur une vraie fouille à mesurer. La ligne « Diag » donne les images
+intégrées par seconde. Comparer une cote du plan au mètre ruban.
 
 ## Installer l'app sur l'iPhone
 
@@ -130,36 +195,45 @@ sol d'une pièce plate lu à ±5 mm, contrôle du 0 à ±1 cm, aucun mur dédoub
 - Dans la visionneuse : zone « Sol sous un seuil » (le trou se sélectionne tout seul), niveau cible = dessus du
   gravier par rapport au 0 (ex. −1,05 m), densité du gravier, marge → volume et tonnage.
 - Éviter le plein soleil direct sur le fond (portée LiDAR réduite) et les flaques (pas de mesure sur l'eau).
+- Parois : passer à moins de 2,5 m de chacune jusqu'à ce que le tapis des murs soit bleu franc, du fond au bord.
+  Finir en revisant le 0 : l'écart donne la dérive, que la visionneuse reporte sur chaque cote.
 
 ## Limites connues (bêta)
 
 - **Dérive** : sur un long parcours, le suivi de l'iPhone dérive (des développeurs signalent une dérive accrue
   sous iOS 26.4+ sur les iPhone à LiDAR — non vérifié). Préférer des scans courts et revenir au point de départ.
 - **Chaque scan a son propre repère** : on ne fusionne pas encore deux scans.
+- **Murs (0.3)** : une seule face est vue, donc pas d'épaisseur de mur. Pas de détection des portes et fenêtres
+  (un miroir ou une vitre trompent le LiDAR). Les parois vues à plus de 2,5 m ne sont pas dans la grille de 2 cm.
 - Les cases à cheval sur une paroi comptent pour moitié dans les volumes ; les cases douteuses (sol à plus de
   15 cm de la médiane de ses voisines) sont écartées et signalées.
 - La vue 3D montre les cases (nuage), pas un maillage ; le maillage ARKit est dans `mesh.obj`
   (groupes : mur, sol, plafond, table, siege, fenetre, porte, autre).
 - La visionneuse charge three.js (vue 3D) et JSZip (ouverture d'un .zip) depuis Internet : sans connexion,
   le plan s'affiche depuis `scan.json` mais ni la 3D ni le .zip.
+- Publiée comme artefact Claude, la visionneuse n'exporte que le SVG (le DXF n'est pas dans la liste des formats
+  que la plateforme laisse télécharger) : pour
+  le DXF, ouvrir la visionneuse du dossier du scan sur l'ordinateur.
 
 ## Arborescence
 
 ```
 ios/LidarPlan.xcodeproj         projet Xcode (dossier synchronisé : tout fichier ajouté dans ios/LidarPlan est compilé)
-ios/LidarPlan/Core/             moteur sans ARKit (grille, projection, export, rendu du plan) — testable sur Mac
+ios/LidarPlan/Core/             moteur sans ARKit (grille, grille fine des murs, projection, export, rendu du plan, tapis) — testable sur Mac
 ios/LidarPlan/Scan/             ARKit / RealityKit : session de scan, tapis AR, écran de scan, journal de diagnostic
 ios/LidarPlan/Library/          liste, détail, export zip
 ios/Tests/main.swift            test sur fouille simulée :  swiftc -O LidarPlan/Core/*.swift Tests/main.swift -o /tmp/t && /tmp/t
 ios/Tests/typecheck.sh          compilation complète sans Xcode (SDK iOS des Command Line Tools)
-ios/Bench/main.swift            banc 80 m² (performances + justesse) : swiftc -O LidarPlan/Core/*.swift Bench/main.swift -o /tmp/b && /tmp/b
+ios/Bench/main.swift            banc 80 m² (performances + justesse) : swiftc -O LidarPlan/Core/*.swift Bench/main.swift -o /tmp/b && /tmp/b [sortie] [maille] [murs]
+                                scénarios : BENCH_TALUS=20 (parois en biseau, degrés) BENCH_RUGO=0.03 (terre bosselée, m) BENCH_DRIFT=0.03 (dérive, m)
 ios/installer-iphone.sh         compile, signe et installe sur l'iPhone branché (à lancer dans le Terminal du Mac)
 viewer/index.html               visionneuse (artefact) : charge scan.json posé à côté, ou un .zip
+tools/test_walls.mjs            test de l'analyse des parois (bloc BEGIN/END WALLS de la visionneuse) : node tools/test_walls.mjs [scan.json…]
 tools/lidarplan_pack.py         range un scan avec sa visionneuse + résumé chiffré (Python standard)
 samples/                        fouille simulée et démo de la visionneuse
 ```
 
-## Format `scan.json` (version 1)
+## Format `scan.json` (version 2 depuis la 0.3 ; la visionneuse lit aussi la version 1)
 
 Unités : **millimètres entiers**. Repère ARKit : `y` vertical vers le haut (gravité), `x` et `z` horizontaux,
 origine = position de l'iPhone au début du scan.
@@ -173,3 +247,9 @@ origine = position de l'iPhone au début du scan.
 - `floor` : `[i, k, x, z, floor_y, count, wall, top_y, structure, wall_x, wall_z]` — une entrée par case du plan :
   hauteur du sol, mur oui/non, haut de structure, position réelle de la face du mur.
 - `trajectory` : `[t_ms, x, y, z]` — trajet de l'iPhone toutes les 0,2 s.
+- **version 2** — `walls` : `[x, y, z, nb_points, nx·1000, nz·1000]` (champs dans `wall_fields`) — une entrée par
+  case de 2 cm d'une surface raide (normale de chaque point à moins de 30° de l'horizontale : murs, parois, talus),
+  gardée si elle a au moins 3 points dont les normales s'accordent ; `x, y, z` = barycentre exact, `nx, nz` =
+  orientation horizontale moyenne, tournée vers l'endroit d'où l'iPhone l'a vue. Dans `meta` : `wallCell` (m),
+  `wallCellCount`, `wallArea` (m², tuiles de 5 cm). Les pentes plus douces (biseau, éboulis) restent décrites
+  par les `voxels`.

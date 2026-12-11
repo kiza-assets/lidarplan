@@ -217,6 +217,11 @@ struct ScanDetailView: View {
                 }
                 if let dy = meta.closureDY {
                     row("Contrôle du 0 en fin de scan", "\(frSigned(dy * 1000, 0)) mm")
+                } else if meta.referenceY != nil {
+                    row("Contrôle du 0 en fin de scan", "non fait (dérive inconnue)")
+                }
+                if let area = meta.wallArea, let cell = meta.wallCell {
+                    row("Murs et parois captés", "\(fr(area, 1)) m² (cases de \(Int((cell * 100).rounded())) cm)")
                 }
             }
             Section("Enregistrement") {

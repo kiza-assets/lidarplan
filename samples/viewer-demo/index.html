@@ -53,6 +53,13 @@ ul.ms button{min-height:28px;padding:0 8px;font-size:13px}
 .seg{display:inline-flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;overflow:hidden}.seg button{border:0;border-radius:0}
 .btn{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:15px}
 .btn:focus-visible{outline:2px solid var(--acc)}
+table.t{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;margin:6px 0}
+table.t th{font-weight:500;color:var(--mute);text-align:right;padding:2px 4px;border-bottom:1px solid var(--line)}
+table.t td{text-align:right;padding:2px 4px;border-bottom:1px dotted var(--line);white-space:nowrap}
+table.t th:first-child,table.t td:first-child{text-align:left}
+.prec{font-size:14px;padding:6px 8px;border-radius:8px;border:1px solid var(--line);margin:6px 0}
+.prec.warn,.alert{color:var(--acc);border-color:var(--acc)}
+.alert{font-size:14px;margin:4px 0}
 </style>
 </head>
 <body>
@@ -74,10 +81,10 @@ ul.ms button{min-height:28px;padding:0 8px;font-size:13px}
         <button data-view="plan" aria-pressed="true">Plan</button><button data-view="3d" aria-pressed="false">3D</button>
       </span>
       <span class="seg" role="group" aria-label="Outil">
-        <button data-mode="pan" aria-pressed="true">Déplacer</button><button data-mode="measure" aria-pressed="false">Mesurer</button><button data-mode="ref" aria-pressed="false">Poser le 0</button><button data-mode="rect" aria-pressed="false">Zone</button>
+        <button data-mode="pan" aria-pressed="true">Déplacer</button><button data-mode="measure" aria-pressed="false">Mesurer</button><button data-mode="ref" aria-pressed="false">Poser le 0</button><button data-mode="rect" aria-pressed="false">Zone</button><button id="bMurs" aria-pressed="false" title="Plans moyens des murs, cotes intérieures">Murs</button>
       </span>
       <span class="seg" role="group" aria-label="Couleur">
-        <button data-color="height" aria-pressed="true">Hauteurs</button><button data-color="thick" aria-pressed="false">Épaisseur gravier</button>
+        <button data-color="height" aria-pressed="true">Hauteurs</button><button data-color="thick" aria-pressed="false">Épaisseur gravier</button><button id="bCourbes" aria-pressed="false" title="Courbes de niveau de la fouille">Courbes</button>
       </span>
     </div>
     <div class="bar">
@@ -112,6 +119,12 @@ ul.ms button{min-height:28px;padding:0 8px;font-size:13px}
       <dl class="kv" id="info"></dl>
       <p class="note">Le 0 vaut <span id="refTxt">–</span>. Outil « Poser le 0 » : clique sur un repère (bord du trou, seuil). Hauteurs au barycentre réel des points LiDAR de chaque case.</p>
     </section>
+    <section id="fouille">
+      <h2>Fouille et parois</h2>
+      <div class="note" id="fouilleMsg">Analyse des parois…</div>
+      <div id="fouilleBody"></div>
+      <div class="bar"><button id="dxf" disabled>DXF</button><button id="svg" disabled>SVG 1:50</button></div>
+    </section>
     <section>
       <h2>Mesures</h2>
       <ul class="ms" id="ms"></ul>
@@ -141,8 +154,457 @@ function tmap(t) {
 }
 $('#lgBar').style.background = 'linear-gradient(90deg,' + [0, .25, .5, .75, 1].map(t => 'rgb(' + cmap(t) + ')').join(',') + ')';
 
+// BEGIN WALLS
+// Analyse de la forme réelle de la fouille et des parois : fonctions pures (aucun DOM, ni S ni st).
+// Unités : mètres, repère du scan (x et z à plat, y vertical). Les niveaux h sont relatifs au 0 (négatifs dans le trou).
+const RAD = Math.PI / 180, DEG = 180 / Math.PI;
+function toUVfixed(x, z, th) { const c = Math.cos(th), s = Math.sin(th); return [c * x - s * z, s * x + c * z]; }
+const pctSorted = (a, p) => a.length ? a[Math.floor((a.length - 1) * p)] : NaN;
+const angDiff = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180);   // écart entre deux angles en degrés, 0..180
+const medianOf = a => { const b = Float64Array.from(a).sort(); const n = b.length; return n ? (n & 1 ? b[n >> 1] : (b[n / 2 - 1] + b[n / 2]) / 2) : NaN; };
+
+// Surface complète : voxels (sans normale) + cellules de mur de 2 cm (avec normale). Un voxel à moins de 3 cm d'une cellule de mur est écarté.
+function surfaceFromScan(obj) {
+  const V = obj.voxels || [], Wl = obj.walls || [];
+  const vf = obj.voxel_fields || ['i', 'layer', 'k', 'count', 'x', 'y', 'z'], wf = obj.wall_fields || ['x', 'y', 'z', 'count', 'nx', 'nz'];
+  const vc = vf.indexOf('count'), vx = vf.indexOf('x'), vy = vf.indexOf('y'), vz = vf.indexOf('z');
+  const wx = wf.indexOf('x'), wy = wf.indexOf('y'), wz = wf.indexOf('z'), wc = wf.indexOf('count'), wnx = wf.indexOf('nx'), wnz = wf.indexOf('nz');
+  const vi = vf.indexOf('i'), vk = vf.indexOf('k'), nV = V.length, nW = Wl.length, cap = nV + nW;
+  // Hauteur de pile : nombre de voxels dans la même colonne de 5 cm (≥ 3 = surface verticale ou en biseau, pas un sol).
+  const colCount = new Map(), colKey = r => (r[vi] + 32768) * 65536 + (r[vk] + 32768);
+  if (vi >= 0 && vk >= 0) for (const r of V) { const k = colKey(r); colCount.set(k, (colCount.get(k) || 0) + 1); }
+  const stack = new Uint8Array(cap);
+  const x = new Float32Array(cap), y = new Float32Array(cap), z = new Float32Array(cap), w = new Float32Array(cap);
+  const nx = new Float32Array(cap), nz = new Float32Array(cap), hasNormal = new Uint8Array(cap), src = new Uint8Array(cap);
+  // Hachage 3D à 4 cm des cellules de mur : grille dense si l'emprise est raisonnable, sinon table de hachage.
+  const CS = 0.04, next = new Int32Array(nW);
+  let ox = 0, oy = 0, oz = 0, gx = 1, gy = 1, gz = 1;
+  if (nW) {
+    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity, c0 = Infinity, c1 = -Infinity;
+    for (const r of Wl) { const a = Math.floor(r[wx] / 1000 / CS), b = Math.floor(r[wy] / 1000 / CS), c = Math.floor(r[wz] / 1000 / CS); if (a < a0) a0 = a; if (a > a1) a1 = a; if (b < b0) b0 = b; if (b > b1) b1 = b; if (c < c0) c0 = c; if (c > c1) c1 = c; }
+    ox = a0 - 1; oy = b0 - 1; oz = c0 - 1; gx = a1 - a0 + 3; gy = b1 - b0 + 3; gz = c1 - c0 + 3;
+  }
+  const dense = gx * gy * gz <= 3e7, HM = (1 << 20) - 1, head = new Int32Array(dense ? gx * gy * gz : HM + 1).fill(-1);
+  const slot = (a, b, c) => dense ? (a - ox >= 0 && a - ox < gx && b - oy >= 0 && b - oy < gy && c - oz >= 0 && c - oz < gz ? (a - ox) + gx * ((b - oy) + gy * (c - oz)) : -1)
+    : (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) & HM;
+  let n = 0;
+  for (let q = 0; q < nW; q++) {
+    const r = Wl[q];
+    x[n] = r[wx] / 1000; y[n] = r[wy] / 1000; z[n] = r[wz] / 1000; w[n] = r[wc];
+    let a = r[wnx] / 1000, b = r[wnz] / 1000; const l = Math.hypot(a, b) || 1;
+    nx[n] = a / l; nz[n] = b / l; hasNormal[n] = 1; src[n] = 1;
+    const h = slot(Math.floor(x[n] / CS), Math.floor(y[n] / CS), Math.floor(z[n] / CS));
+    next[q] = head[h]; head[h] = q; n++;
+  }
+  const near2 = 0.03 * 0.03;
+  for (let q = 0; q < nV; q++) {
+    const r = V[q], px = r[vx] / 1000, py = r[vy] / 1000, pz = r[vz] / 1000;
+    let near = false;
+    if (nW) {
+      const ax = Math.floor(px / CS), ay = Math.floor(py / CS), az = Math.floor(pz / CS);
+      for (let dx = -1; dx <= 1 && !near; dx++) for (let dy = -1; dy <= 1 && !near; dy++) for (let dz = -1; dz <= 1 && !near; dz++) {
+        const h = slot(ax + dx, ay + dy, az + dz); if (h < 0) continue;
+        for (let e = head[h]; e >= 0; e = next[e]) {
+          const ddx = x[e] - px, ddy = y[e] - py, ddz = z[e] - pz;
+          if (ddx * ddx + ddy * ddy + ddz * ddz < near2) { near = true; break; }
+        }
+      }
+    }
+    if (near) continue;
+    x[n] = px; y[n] = py; z[n] = pz; w[n] = r[vc]; stack[n] = Math.min(255, colCount.get(colKey(r)) || 0); n++;
+  }
+  // Colonnes du plan (sol), pour repérer la zone de la fouille.
+  const F = obj.floor || [], ff = obj.floor_fields || [], fx = ff.indexOf('x'), fz = ff.indexOf('z'), fy = ff.indexOf('floor_y');
+  const fl = { n: F.length, x: new Float32Array(F.length), z: new Float32Array(F.length), y: new Float32Array(F.length) };
+  if (fx >= 0 && fz >= 0 && fy >= 0) F.forEach((r, q) => { fl.x[q] = r[fx] / 1000; fl.z[q] = r[fz] / 1000; fl.y[q] = r[fy] / 1000; }); else fl.n = 0;
+  return { n, x: x.slice(0, n), y: y.slice(0, n), z: z.slice(0, n), w: w.slice(0, n), nx: nx.slice(0, n), nz: nz.slice(0, n), hasNormal: hasNormal.slice(0, n), src: src.slice(0, n), stack: stack.slice(0, n), floor: fl, nWall: nW };
+}
+
+// Orientation des murs : angle θ (rad) à donner à toUVfixed pour mettre les murs à l'horizontale / verticale (à 90° près).
+function estimateTheta(surf) {
+  let sc = 0, ss = 0;
+  for (let j = 0; j < surf.n; j++) if (surf.hasNormal[j]) { const a = Math.atan2(surf.nz[j], surf.nx[j]); sc += surf.w[j] * Math.cos(4 * a); ss += surf.w[j] * Math.sin(4 * a); }
+  return sc * sc + ss * ss < 1e-9 ? 0 : -Math.atan2(ss, sc) / 4;
+}
+
+// Rectangle (u, v) des colonnes dont le sol est sous ref − 0,30 m, élargi de 0,6 m. null s'il n'y en a pas (pas de fouille).
+function fouilleZone(surf, ref, theta) {
+  const f = surf.floor; if (!f || !f.n) return null;
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity, c = 0;
+  for (let j = 0; j < f.n; j++) if (f.y[j] < ref - 0.30) {
+    const [u, v] = toUVfixed(f.x[j], f.z[j], theta);
+    if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v; c++;
+  }
+  return c < 12 ? null : { theta, u0: u0 - 0.6, u1: u1 + 0.6, v0: v0 - 0.6, v1: v1 + 0.6, n: c };
+}
+
+// Niveaux par défaut : −0,05 puis tous les 0,10 m jusqu'au fond (p2 % de y dans la zone), plus fond + 0,05.
+// Le niveau du fond lui-même est exclu (on couperait le plancher) : on s'arrête à 4 cm au-dessus.
+function defaultLevels(surf, ref, zone) {
+  if (!zone) return { levels: [], fond: null };
+  const ys = []; const th = zone.theta;
+  const c = Math.cos(th), s = Math.sin(th);
+  for (let j = 0; j < surf.n; j++) {
+    const u = c * surf.x[j] - s * surf.z[j], v = s * surf.x[j] + c * surf.z[j];
+    if (u >= zone.u0 && u <= zone.u1 && v >= zone.v0 && v <= zone.v1) ys.push(surf.y[j]);
+  }
+  if (ys.length < 50) return { levels: [], fond: null };
+  const fond = pctSorted(Float32Array.from(ys).sort(), 0.02) - ref;
+  if (fond > -0.25) return { levels: [], fond };
+  const r4 = v => Math.round(v * 1e4) / 1e4, levels = [];
+  for (let h = -0.05; h >= fond + 0.04; h -= 0.10) levels.push(r4(h));
+  const lf = r4(fond + 0.05); if (levels.every(h => Math.abs(h - lf) >= 0.03)) levels.push(lf);   // pas de doublon à moins de 3 cm
+  return { levels, fond };
+}
+
+// Rayon médian par tranche d'angle (nb tranches) autour de (cx, cz). NaN = tranche vide.
+function ringRadii(pts, cx, cz, nb) {
+  const m = pts.length >> 1, bin = new Int32Array(m), r = new Float32Array(m), cnt = new Int32Array(nb + 1);
+  for (let j = 0; j < m; j++) {
+    const dx = pts[2 * j] - cx, dz = pts[2 * j + 1] - cz; let a = Math.atan2(dz, dx); if (a < 0) a += 2 * Math.PI;
+    const b = Math.min(nb - 1, Math.floor(a / (2 * Math.PI) * nb)); bin[j] = b; r[j] = Math.hypot(dx, dz); cnt[b + 1]++;
+  }
+  for (let b = 0; b < nb; b++) cnt[b + 1] += cnt[b];
+  const fill = cnt.slice(0, nb), vals = new Float32Array(m);
+  for (let j = 0; j < m; j++) vals[fill[bin[j]]++] = r[j];
+  const out = new Float32Array(nb).fill(NaN);
+  for (let b = 0; b < nb; b++) {
+    const k = cnt[b + 1] - cnt[b]; if (k < 3) continue;
+    const sub = vals.subarray(cnt[b], cnt[b + 1]).sort();
+    out[b] = k & 1 ? sub[k >> 1] : (sub[k / 2 - 1] + sub[k / 2]) / 2;
+  }
+  return out;
+}
+// Médiane glissante sur 3 tranches (cyclique) ; une tranche vide reste vide.
+function smooth3(r) {
+  const n = r.length, out = new Float32Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    if (!isFinite(r[i])) continue;
+    const t = [r[(i + n - 1) % n], r[i], r[(i + 1) % n]].filter(isFinite).sort((a, b) => a - b);
+    out[i] = t.length === 3 ? t[1] : (t[0] + t[t.length - 1]) / 2;
+  }
+  return out;
+}
+
+// Une coupe horizontale par niveau h (m, relatif au 0). zone : omise = calculée ; null = pas de fouille (aucune coupe).
+function sections(surf, ref, levels, tol = 0.01, theta = 0, zone) {
+  if (zone === undefined) zone = fouilleZone(surf, ref, theta);
+  if (!zone) return [];
+  const idx = [];
+  const c0 = Math.cos(zone.theta), s0 = Math.sin(zone.theta);
+  for (let j = 0; j < surf.n; j++) { const u = c0 * surf.x[j] - s0 * surf.z[j], v = s0 * surf.x[j] + c0 * surf.z[j]; if (u >= zone.u0 && u <= zone.u1 && v >= zone.v0 && v <= zone.v1) idx.push(j); }
+  const NB = 180;   // tranches de 2°
+  return levels.map(h => {
+    const y0 = ref + h, sel = idx.filter(j => Math.abs(surf.y[j] - y0) <= tol + 1e-9), m = sel.length;
+    const pts = new Float32Array(2 * m); sel.forEach((j, q) => { pts[2 * q] = surf.x[j]; pts[2 * q + 1] = surf.z[j]; });
+    const sec = { h, count: m, theta: zone.theta, pts, cx: NaN, cz: NaN, radii: new Float32Array(NB).fill(NaN), outline: [], width: null, length: null, widthPts: null, lengthPts: null };
+    if (m < 20) return sec;
+    const xs = new Float64Array(m), zs = new Float64Array(m), us = new Float64Array(m), vs = new Float64Array(m);
+    for (let q = 0; q < m; q++) { xs[q] = pts[2 * q]; zs[q] = pts[2 * q + 1]; const [u, v] = toUVfixed(xs[q], zs[q], zone.theta); us[q] = u; vs[q] = v; }
+    // Centre : milieu de la zone de la fouille (et non la médiane des points : une paroi mieux vue que les autres décentrerait tout le contour).
+    const zc = Math.cos(zone.theta), zs_ = Math.sin(zone.theta), zu = (zone.u0 + zone.u1) / 2, zv = (zone.v0 + zone.v1) / 2;
+    sec.cx = zc * zu + zs_ * zv; sec.cz = -zs_ * zu + zc * zv;
+    sec.radii = smooth3(ringRadii(pts, sec.cx, sec.cz, NB));
+    sec.outline = Array.from(sec.radii, (r, i) => isFinite(r) ? [sec.cx + r * Math.cos((i + .5) * 2 * RAD), sec.cz + r * Math.sin((i + .5) * 2 * RAD)] : null);
+    // widthPts/lengthPts : percentiles 2–98 % de tous les points (informatif : les points extrêmes gonflent une paroi rugueuse de 4 à 5 cm).
+    // Côtés : médiane des coordonnées des POINTS dans un secteur de ±25° autour de chaque axe (≥ 8 points). Un côté peu couvert
+    // (paroi mal scannée) laisse la cote à null plutôt que de la remplacer par un percentile des autres parois (fausse de 14 cm).
+    const side = [[], [], [], []], [cu, cv] = toUVfixed(sec.cx, sec.cz, zone.theta);
+    for (let q = 0; q < m; q++) {
+      const du = us[q] - cu, dv = vs[q] - cv, ang = Math.atan2(dv, du) * DEG;
+      if (angDiff(ang, 0) <= 25) side[0].push(us[q]); else if (angDiff(ang, 180) <= 25) side[1].push(us[q]); else if (angDiff(ang, 90) <= 25) side[2].push(vs[q]); else if (angDiff(ang, 270) <= 25) side[3].push(vs[q]);
+    }
+    const su = Float64Array.from(us).sort(), sv = Float64Array.from(vs).sort();
+    sec.widthPts = pctSorted(su, .98) - pctSorted(su, .02); sec.lengthPts = pctSorted(sv, .98) - pctSorted(sv, .02);
+    sec.width = side[0].length >= 8 && side[1].length >= 8 ? medianOf(side[0]) - medianOf(side[1]) : null;
+    sec.length = side[2].length >= 8 && side[3].length >= 8 ? medianOf(side[2]) - medianOf(side[3]) : null;
+    return sec;
+  });
+}
+
+// Pente locale des parois entre deux coupes (haut, bas) distantes de dh m : tranches de 5°, groupées par côté (+u, −u, +v, −v).
+// Le recul est mesuré perpendiculairement à la paroi (le rayon seul gonfle les pentes vers les coins) ; les tranches presque
+// parallèles à la paroi (incidence > 60°) sont écartées.
+function wallSlopes(secTop, secBottom, dh) {
+  const out = { '+u': null, '-u': null, '+v': null, '-v': null };
+  if (!secTop || !secBottom || !(dh > 0) || secTop.count < 20 || secBottom.count < 20) return out;
+  const nb = 72, cx = secTop.cx, cz = secTop.cz, c = Math.cos(secTop.theta), s = Math.sin(secTop.theta);
+  const r1 = smooth3(ringRadii(secTop.pts, cx, cz, nb)), r2 = smooth3(ringRadii(secBottom.pts, cx, cz, nb));
+  const P = i => { i = (i + nb) % nb; if (!isFinite(r1[i])) return null; const a = (i + .5) * 5 * RAD; return [cx + r1[i] * Math.cos(a), cz + r1[i] * Math.sin(a)]; };
+  const acc = { '+u': [], '-u': [], '+v': [], '-v': [] };
+  for (let i = 0; i < nb; i++) {
+    if (!isFinite(r1[i]) || !isFinite(r2[i])) continue;
+    let A = P(i - 2), B = P(i + 2); if (!A || !B) { A = P(i - 1); B = P(i + 1); } if (!A || !B) continue;
+    let tx = B[0] - A[0], tz = B[1] - A[1]; const l = Math.hypot(tx, tz); if (l < 1e-6) continue;
+    let ox = tz / l, oz = -tx / l; const a = (i + .5) * 5 * RAD, rx = Math.cos(a), rz = Math.sin(a);
+    if (ox * rx + oz * rz < 0) { ox = -ox; oz = -oz; }
+    const cosPsi = ox * rx + oz * rz; if (cosPsi < 0.5) continue;
+    const recul = (r1[i] - r2[i]) * cosPsi, nu = c * ox - s * oz, nv = s * ox + c * oz;
+    acc[Math.abs(nu) > Math.abs(nv) ? (nu > 0 ? '+u' : '-u') : (nv > 0 ? '+v' : '-v')].push([Math.atan(recul / dh) * DEG, recul * 100]);
+  }
+  for (const k in acc) {
+    const a = acc[k]; if (!a.length) continue;
+    const ang = a.map(p => p[0]), rec = a.map(p => p[1]);
+    out[k] = { n: a.length, deg: { min: Math.min(...ang), med: medianOf(ang), max: Math.max(...ang) }, recul: { min: Math.min(...rec), med: medianOf(rec), max: Math.max(...rec) } };
+  }
+  return out;
+}
+
+// Plans d'une direction : moindres carrés d = a + b·y, après recherche grossière de l'inclinaison b.
+function planesForDirection(d, y, s, w) {
+  const m = d.length, out = [];
+  let live = new Int32Array(m); for (let i = 0; i < m; i++) live[i] = i;   // indices encore disponibles
+  let total = 0, dmin = Infinity, dmax = -Infinity, ymax = 0;
+  for (let i = 0; i < m; i++) { total += w[i]; if (d[i] < dmin) dmin = d[i]; if (d[i] > dmax) dmax = d[i]; ymax = Math.max(ymax, Math.abs(y[i])); }
+  if (!m) return out;
+  const E0 = dmin - 0.6 * ymax - 0.05, nbin = Math.ceil((dmax - dmin + 1.2 * ymax + 0.1) / 0.01) + 4, hist = new Float64Array(nbin), stride = Math.max(1, Math.floor(m / 6000));
+  let rejets = 0;
+  for (let it = 0; it < 10 && rejets < 3; it++) {
+    // Recherche de l'inclinaison b : grossière (pas 0,06) puis fine (pas 0,01) autour du meilleur, sur un sous-échantillon.
+    let best = { sc: 0, b: 0, bin: 0 };
+    const tryTilt = b => {
+      hist.fill(0);
+      for (let q = 0; q < live.length; q += stride) { const i = live[q]; hist[Math.floor((d[i] - b * y[i] - E0) / 0.01)] += w[i]; }
+      for (let k = 1; k < nbin - 1; k++) { const sc = hist[k - 1] + hist[k] + hist[k + 1]; if (sc > best.sc) best = { sc, b, bin: k }; }
+    };
+    for (let k = -10; k <= 10; k++) tryTilt(k * 0.06);
+    const b0 = best.b; for (let k = -5; k <= 5; k++) if (k) tryTilt(b0 + k * 0.01);
+    if (best.sc * stride < 0.02 * total) break;
+    let a = E0 + (best.bin + .5) * 0.01, b = best.b;
+    const lsStride = Math.max(1, Math.floor(live.length / 20000));
+    for (let r = 0; r < 4; r++) {
+      const win = r === 0 ? 0.03 : 0.04; let Sw = 0, Sy = 0, Syy = 0, Sd = 0, Syd = 0;
+      for (let t = 0; t < live.length; t += (r < 3 ? lsStride : 1)) { const i = live[t]; if (Math.abs(d[i] - a - b * y[i]) > win) continue; const q = w[i]; Sw += q; Sy += q * y[i]; Syy += q * y[i] * y[i]; Sd += q * d[i]; Syd += q * y[i] * d[i]; }
+      if (!Sw) break;
+      const den = Sw * Syy - Sy * Sy;
+      if (den > 1e-4 * Sw * Sw) { b = Math.max(-0.8, Math.min(0.8, (Sw * Syd - Sy * Sd) / den)); a = (Sd - b * Sy) / Sw; } else { b = 0; a = Sd / Sw; }
+    }
+    const inl = []; let weight = 0;
+    const rest = [];
+    for (let t = 0; t < live.length; t++) { const i = live[t]; if (Math.abs(d[i] - a - b * y[i]) <= 0.04) { inl.push(i); weight += w[i]; } else rest.push(i); }
+    live = Int32Array.from(rest);
+    if (!inl.length || weight < 0.02 * total) { rejets++; continue; }
+    const ys = Float64Array.from(inl, i => y[i]).sort(), y0 = pctSorted(ys, .02), y1 = pctSorted(ys, .98);
+    if (y1 - y0 < 0.30) { rejets++; continue; }
+    const res = Float64Array.from(inl, i => d[i] - a - b * y[i]).sort();
+    const sv = Float64Array.from(inl, i => s[i]).sort(), smin = sv[0], nS = Math.ceil((sv[sv.length - 1] - smin) / 0.02) + 1, occ = new Uint8Array(nS);
+    for (const v of sv) occ[Math.floor((v - smin) / 0.02)] = 1;
+    // Occupation au pas de 2 cm ; trous de moins de 15 cm fusionnés ; segments de moins de 30 cm rejetés.
+    const segs = []; let k = 0;
+    while (k < nS) {
+      if (!occ[k]) { k++; continue; }
+      let e = k, gap = 0;
+      for (let q = k + 1; q < nS; q++) { if (occ[q]) { e = q; gap = 0; } else if (++gap >= 8) break; }
+      if ((e - k + 1) * 0.02 >= 0.30) segs.push([smin + k * 0.02, smin + (e + 1) * 0.02]);
+      k = e + 1;
+    }
+    if (!segs.length) { rejets++; continue; }
+    rejets = 0;
+    out.push({ a, b, talus: Math.atan(-b) * DEG, bosses: [pctSorted(res, .05) * 100, pctSorted(res, .95) * 100], y0, y1, s0: segs[0][0], s1: segs[segs.length - 1][1], segments: segs, n: inl.length, weight, share: weight / total });
+  }
+  return out;
+}
+
+// Plans moyens des surfaces raides (points avec normale seulement). Renvoie { planes, dedoublements, note }.
+// Convention : d = p·n = a + b·y avec n la normale vers l'intérieur ; talus > 0 = la paroi se rapproche de l'intérieur en descendant (biseau normal).
+function wallPlanes(surf, theta) {
+  const res = { planes: [], dedoublements: [], note: null };
+  const idx = []; for (let j = 0; j < surf.n; j++) if (surf.hasNormal[j]) idx.push(j);
+  if (idx.length < 100) { res.note = 'format v1, sans normales'; return res; }
+  // 1) directions : histogramme pondéré des angles de normale (1°), lissé, puis calé sur les axes de θ à 6° près.
+  const H = new Float64Array(360); let total = 0;
+  idx.forEach(j => { let a = Math.atan2(surf.nz[j], surf.nx[j]) * DEG; if (a < 0) a += 360; H[Math.min(359, Math.floor(a))] += surf.w[j]; total += surf.w[j]; });
+  const K = [1, 2, 3, 2, 1], Hs = new Float64Array(360);
+  for (let b = 0; b < 360; b++) for (let k = -2; k <= 2; k++) Hs[b] += H[(b + k + 360) % 360] * K[k + 2] / 9;
+  const dirs = [];
+  for (let it = 0; it < 8; it++) {
+    let bi = 0; for (let b = 1; b < 360; b++) if (Hs[b] > Hs[bi]) bi = b;
+    let mass = 0; for (let k = -15; k <= 15; k++) mass += H[(bi + k + 360) % 360];
+    if (mass < 0.04 * total) break;
+    let ang = bi + .5;
+    for (let k = 0; k < 4; k++) { const ax = (((-theta * DEG + 90 * k) % 360) + 360) % 360; if (angDiff(ang, ax) <= 6) { ang = ax; break; } }
+    dirs.push(ang);
+    for (let k = -25; k <= 25; k++) { Hs[(bi + k + 360) % 360] = 0; H[(bi + k + 360) % 360] = 0; }
+  }
+  // 2) chaque point va à la direction la plus proche (à moins de 20°) ; plans par direction.
+  const groups = dirs.map(() => []);
+  const dc = dirs.map(D => Math.cos(D * RAD)), ds = dirs.map(D => Math.sin(D * RAD)), c20 = Math.cos(20 * RAD);
+  for (let q = 0; q < idx.length; q++) {
+    const j = idx[q]; let bd = -1, bv = c20;
+    for (let i = 0; i < dc.length; i++) { const e = surf.nx[j] * dc[i] + surf.nz[j] * ds[i]; if (e > bv) { bv = e; bd = i; } }
+    if (bd >= 0) groups[bd].push(j);
+  }
+  dirs.forEach((D, di) => {
+    const g = groups[di], cn = Math.cos(D * RAD), sn = Math.sin(D * RAD), m = g.length;
+    const d = new Float64Array(m), y = new Float64Array(m), s = new Float64Array(m), w = new Float64Array(m);
+    g.forEach((j, q) => { d[q] = surf.x[j] * cn + surf.z[j] * sn; y[q] = surf.y[j]; s[q] = -surf.x[j] * sn + surf.z[j] * cn; w[q] = surf.w[j]; });
+    for (const p of planesForDirection(d, y, s, w)) {
+      Object.assign(p, { dirIdx: di, dir: D, nx: cn, nz: sn, dedouble: false });
+      const ym = (p.y0 + p.y1) / 2, e = p.a + p.b * ym;
+      p.lines = p.segments.map(([s0, s1]) => ({ x0: e * cn - s0 * sn, z0: e * sn + s0 * cn, x1: e * cn - s1 * sn, z1: e * sn + s1 * cn, y: ym }));
+      res.planes.push(p);
+    }
+  });
+  // 2 bis) parois vues seulement en voxels (peu ou pas de cellules de mur avec normale, p. ex. paroi du trou peu couverte) :
+  //    pour chaque axe trouvé, on cherche des plans dans les voxels de colonnes empilées (≥ 3). Sans normale, le sens est pris vers
+  //    l'intérieur (centre des points de même hauteur) ; un plan déjà trouvé (même sens, même position à 3 cm) est ignoré.
+  if (surf.stack) {
+    const cand = []; for (let j = 0; j < surf.n; j++) if (!surf.hasNormal[j] && surf.stack[j] >= 3) cand.push(j);
+    if (cand.length >= 100) for (const D of dirs.slice()) for (const flip of [0, 1]) {
+      const Dd = (D + 180 * flip) % 360, cn = Math.cos(Dd * RAD), sn = Math.sin(Dd * RAD), m = cand.length;
+      const d = new Float64Array(m), y = new Float64Array(m), s = new Float64Array(m), w = new Float64Array(m);
+      cand.forEach((j, q) => { d[q] = surf.x[j] * cn + surf.z[j] * sn; y[q] = surf.y[j]; s[q] = -surf.x[j] * sn + surf.z[j] * cn; w[q] = 1; });   // poids 1 : les comptes de points d'un voxel de sol écraseraient ceux d'une paroi
+      for (const p of planesForDirection(d, y, s, w)) {
+        let cx = 0, cz = 0, c = 0; for (let j = 0; j < surf.n; j++) if (surf.y[j] >= p.y0 && surf.y[j] <= p.y1) { cx += surf.x[j]; cz += surf.z[j]; c++; }
+        const ym = (p.y0 + p.y1) / 2, e = p.a + p.b * ym;
+        if (!c || (cx / c) * cn + (cz / c) * sn < e) continue;   // le centre doit être du côté de la normale
+        if (res.planes.some(q => angDiff(q.dir, Dd) < 3 && Math.abs((q.a + q.b * ym) - e) < 0.03 && q.y0 < p.y1 && q.y1 > p.y0)) continue;
+        let di = dirs.findIndex(q => angDiff(q, Dd) < 1); if (di < 0) { dirs.push(Dd); di = dirs.length - 1; }
+        Object.assign(p, { dirIdx: di, dir: Dd, nx: cn, nz: sn, dedouble: false, voxels: true });
+        p.lines = p.segments.map(([s0, s1]) => ({ x0: e * cn - s0 * sn, z0: e * sn + s0 * cn, x1: e * cn - s1 * sn, z1: e * sn + s1 * cn, y: ym }));
+        res.planes.push(p);
+      }
+    }
+  }
+  // 3) paroi dédoublée : même direction, écart de 3 à 12 cm, chacun ≥ 25 % du plus fort, étendues en u qui se recouvrent à plus de 50 %.
+  //    On exige aussi un recouvrement en hauteur d'au moins 30 cm (sinon un mur de pièce et une paroi de fouille se confondraient).
+  const P = res.planes;
+  for (let i = 0; i < P.length; i++) for (let j = i + 1; j < P.length; j++) {
+    const A = P[i], B = P[j]; if (A.dirIdx !== B.dirIdx) continue;
+    const wmax = Math.max(A.weight, B.weight); if (Math.min(A.weight, B.weight) < 0.25 * wmax) continue;
+    const yl = Math.max(A.y0, B.y0), yh = Math.min(A.y1, B.y1); if (yh - yl < 0.30) continue;
+    const ov = Math.min(A.s1, B.s1) - Math.max(A.s0, B.s0); if (ov <= 0.5 * Math.min(A.s1 - A.s0, B.s1 - B.s0)) continue;
+    const ym = (yl + yh) / 2, gap = Math.abs((A.a + A.b * ym) - (B.a + B.b * ym));
+    if (gap < 0.03 || gap > 0.12) continue;
+    A.dedouble = B.dedouble = true;
+    res.dedoublements.push({ ecart_cm: Math.round(gap * 1000) / 10, planes: [i, j], message: 'paroi vue deux fois à ' + (Math.round(gap * 1000) / 10).toString().replace('.', ',') + ' cm d\'écart : dérive du suivi probable' });
+  }
+  return res;
+}
+
+// Cotes intérieures : paires de plans parallèles, normales opposées, qui se font face.
+// Distance à mi-hauteur de leur recouvrement ; en haut et en bas aussi si l'un des deux a un talus de plus de 3°.
+function roomDims(planes) {
+  planes = Array.isArray(planes) ? planes : (planes && planes.planes) || [];
+  const out = [];
+  for (let i = 0; i < planes.length; i++) for (let j = i + 1; j < planes.length; j++) {
+    const A = planes[i], B = planes[j];
+    if (A.nx * B.nx + A.nz * B.nz > -Math.cos(5 * RAD)) continue;
+    const yl = Math.max(A.y0, B.y0), yh = Math.min(A.y1, B.y1); if (yh - yl < 0.30) continue;
+    const tx = -A.nz, tz = A.nx, sOf = (x, z) => x * tx + z * tz;
+    const lo = Math.max(...[A, B].map(p => Math.min(...p.lines.flatMap(l => [sOf(l.x0, l.z0), sOf(l.x1, l.z1)])))), hi = Math.min(...[A, B].map(p => Math.max(...p.lines.flatMap(l => [sOf(l.x0, l.z0), sOf(l.x1, l.z1)]))));
+    const lenA = A.s1 - A.s0, lenB = B.s1 - B.s0; if (hi - lo <= 0.5 * Math.min(lenA, lenB) || hi - lo < 0.30) continue;
+    const dist = y => -(B.a + B.b * y) - (A.a + A.b * y), ym = (yl + yh) / 2, dm = dist(ym); if (dm <= 0) continue;
+    const sc = (lo + hi) / 2, ex = A.a + A.b * ym, p0 = [ex * A.nx + sc * tx, ex * A.nz + sc * tz];
+    const dim = { i, j, dist: dm, y: ym, p0, p1: [p0[0] + dm * A.nx, p0[1] + dm * A.nz], y0: yl, y1: yh, top: null, bottom: null };
+    if (Math.abs(A.talus) > 3 || Math.abs(B.talus) > 3) { dim.top = dist(yh); dim.bottom = dist(yl); }
+    out.push(dim);
+  }
+  return out;
+}
+
+// Incertitude des cotes (m) d'après le contrôle du 0 en fin de scan ; null = non contrôlée.
+function uncertainty(meta) {
+  const dy = meta && meta.closureDY, dh = meta && meta.closureDH, ok = v => v != null && isFinite(v);
+  if (!ok(dy) && !ok(dh)) return null;
+  return Math.max(0.01, ok(dy) ? Math.abs(dy) : 0, ok(dh) ? Math.abs(dh) : 0);
+}
+// Une cote : au cm près, jamais au mm.
+function fmtM(v) { return (v < 0 ? '−' : '') + Math.abs(v).toFixed(2).replace('.', ',') + ' m'; }
+function fmtCote(v, unc) { return fmtM(v) + (unc == null ? ' (non contrôlé)' : ' ± ' + Math.max(1, Math.round(unc * 100)) + ' cm'); }
+function precisionTxt(unc) { return unc == null ? 'précision non contrôlée : vérifier au mètre ruban' : 'cotes ±' + Math.max(1, Math.round(unc * 100)) + ' cm'; }
+
+// Analyse complète d'un scan.json (version 1 ou 2). opts : { ref, theta, surf } facultatifs. Pas de fouille : sections vides.
+function analyze(obj, opts = {}) {
+  const surf = opts.surf || surfaceFromScan(obj), meta = obj.meta || {};
+  let ref = opts.ref;
+  if (ref == null) {
+    ref = meta.referenceY;
+    if (ref == null || !isFinite(ref)) { const f = surf.floor, ys = Float32Array.from(f.y.subarray(0, f.n)).sort(); ref = ys.length ? pctSorted(ys, .95) : 0; }
+  }
+  const theta = opts.theta != null ? opts.theta : estimateTheta(surf);
+  const zone = fouilleZone(surf, ref, theta), dl = defaultLevels(surf, ref, zone);
+  const secs = sections(surf, ref, dl.levels, 0.01, theta, zone);
+  const deep = secs.filter(s => s.h >= dl.fond + 0.08), top = secs.find(s => s.h <= -0.10) || secs[0], bottom = deep[deep.length - 1];
+  const slopes = top && bottom && top !== bottom ? wallSlopes(top, bottom, top.h - bottom.h) : null;
+  const wp = wallPlanes(surf, theta);
+  return { surf, ref, theta, zone, levels: dl.levels, fond: dl.fond, sections: secs, slopes, slopeFrom: top ? top.h : null, slopeTo: bottom ? bottom.h : null, planes: wp.planes, dedoublements: wp.dedoublements, notes: wp.note, dims: roomDims(wp.planes), unc: uncertainty(meta) };
+}
+
+// ----- Exports. model : { name, date, theta, zero:[x,z]|null, unc, sections:[{h, outline}], planes:[{lines, dedouble}], dims:[{p0,p1,dist,...}] }
+const asciiTxt = t => String(t).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/±/g, '+/-').replace(/−/g, '-').replace(/[^\x20-\x7e]/g, '?');
+// Morceaux continus d'un contour fermé (les trous restent des trous). Contour sans trou : un seul morceau fermé.
+function outlineRuns(o) {
+  if (!o.length) return [];
+  if (o.every(p => p)) return [{ pts: o, closed: true }];
+  const start = o.findIndex(p => !p), runs = []; let cur = [];
+  for (let k = 1; k <= o.length; k++) { const p = o[(start + k) % o.length]; if (p) cur.push(p); else { if (cur.length > 1) runs.push({ pts: cur, closed: false }); cur = []; } }
+  if (cur.length > 1) runs.push({ pts: cur, closed: false });
+  return runs;
+}
+function toDXF(model) {
+  const th = model.theta || 0, z0 = model.zero ? toUVfixed(model.zero[0], model.zero[1], th) : [0, 0];
+  const P = (x, z) => { const [u, v] = toUVfixed(x, z, th); return [(u - z0[0]) * 1000, (v - z0[1]) * 1000]; };   // mm
+  const L = [], g = (c, v) => { L.push(String(c)); L.push(String(v)); }, f = v => (Math.round(v * 10) / 10).toString();
+  const layers = [['COURBES', 5], ['MURS', 7], ['COTES', 1], ['ZERO', 3]];
+  g(0, 'SECTION'); g(2, 'HEADER'); g(9, '$ACADVER'); g(1, 'AC1009'); g(0, 'ENDSEC');
+  g(0, 'SECTION'); g(2, 'TABLES');
+  g(0, 'TABLE'); g(2, 'LTYPE'); g(70, 1); g(0, 'LTYPE'); g(2, 'CONTINUOUS'); g(70, 0); g(3, 'Solid line'); g(72, 65); g(73, 0); g(40, 0); g(0, 'ENDTAB');
+  g(0, 'TABLE'); g(2, 'LAYER'); g(70, layers.length); layers.forEach(([n, c]) => { g(0, 'LAYER'); g(2, n); g(70, 0); g(62, c); g(6, 'CONTINUOUS'); }); g(0, 'ENDTAB');
+  g(0, 'ENDSEC'); g(0, 'SECTION'); g(2, 'ENTITIES');
+  const line = (ly, a, b) => { g(0, 'LINE'); g(8, ly); g(10, f(a[0])); g(20, f(a[1])); g(30, 0); g(11, f(b[0])); g(21, f(b[1])); g(31, 0); };
+  const text = (ly, p, h, t) => { g(0, 'TEXT'); g(8, ly); g(10, f(p[0])); g(20, f(p[1])); g(30, 0); g(40, h); g(1, asciiTxt(t)); };
+  for (const sec of model.sections || []) for (const run of outlineRuns(sec.outline || [])) {
+    g(0, 'POLYLINE'); g(8, 'COURBES'); g(66, 1); g(10, 0); g(20, 0); g(30, 0); g(70, run.closed ? 9 : 8);
+    for (const p of run.pts) { const q = P(p[0], p[1]); g(0, 'VERTEX'); g(8, 'COURBES'); g(10, f(q[0])); g(20, f(q[1])); g(30, f(sec.h * 1000)); g(70, 32); }
+    g(0, 'SEQEND'); g(8, 'COURBES');
+  }
+  for (const pl of model.planes || []) for (const l of pl.lines || []) line('MURS', P(l.x0, l.z0), P(l.x1, l.z1));
+  for (const d of model.dims || []) { const a = P(d.p0[0], d.p0[1]), b = P(d.p1[0], d.p1[1]); line('COTES', a, b); text('COTES', [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 100, fmtCote(d.dist, model.unc)); }
+  if (model.zero) { g(0, 'POINT'); g(8, 'ZERO'); g(10, 0); g(20, 0); g(30, 0); text('ZERO', [60, 60], 100, '0'); }
+  g(0, 'ENDSEC'); g(0, 'EOF');
+  return L.join('\n') + '\n';
+}
+// SVG à l'échelle 1:scale : l'unité du dessin est le millimètre sur le papier ; les textes sont en cm.
+function toSVG(model, scale = 50) {
+  const th = model.theta || 0, k = 1000 / scale, z0 = model.zero ? toUVfixed(model.zero[0], model.zero[1], th) : [0, 0];
+  const P = (x, z) => { const [u, v] = toUVfixed(x, z, th); return [(u - z0[0]) * k, (v - z0[1]) * k]; };
+  const f = v => (Math.round(v * 100) / 100).toString(), E = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const all = [], body = [];
+  const secs = (model.sections || []).filter(s => s.outline && s.outline.length);
+  const hmin = Math.min(...secs.map(s => s.h), -0.01);
+  for (const sec of secs) {
+    const col = 'hsl(' + Math.round(220 - 200 * Math.min(1, sec.h / hmin)) + ',70%,40%)';
+    let longest = null;
+    for (const run of outlineRuns(sec.outline)) {
+      const pts = run.pts.map(p => P(p[0], p[1])); all.push(...pts);
+      body.push('<path d="M' + pts.map(p => f(p[0]) + ' ' + f(p[1])).join('L') + (run.closed ? 'Z' : '') + '" fill="none" stroke="' + col + '" stroke-width="0.25"/>');
+      if (!longest || pts.length > longest.length) longest = pts;
+    }
+    if (longest) body.push('<text x="' + f(longest[0][0]) + '" y="' + f(longest[0][1]) + '" font-size="2.5" fill="' + col + '">' + E(fmtM(sec.h).replace(' m', '')) + '</text>');
+  }
+  for (const pl of model.planes || []) for (const l of pl.lines || []) {
+    const a = P(l.x0, l.z0), b = P(l.x1, l.z1); all.push(a, b);
+    body.push('<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="' + (pl.dedouble ? '#e8590c' : '#23252b') + '" stroke-width="0.7"/>');
+  }
+  for (const d of model.dims || []) {
+    const a = P(d.p0[0], d.p0[1]), b = P(d.p1[0], d.p1[1]); all.push(a, b);
+    body.push('<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="#e8590c" stroke-width="0.25"/>');
+    body.push('<text x="' + f((a[0] + b[0]) / 2) + '" y="' + f((a[1] + b[1]) / 2 - 1) + '" font-size="3" text-anchor="middle" fill="#e8590c">' + E(fmtCote(d.dist, model.unc)) + '</text>');
+  }
+  if (model.zero) { all.push([0, 0]); body.push('<circle cx="0" cy="0" r="1.2" fill="#e8590c"/><text x="2" y="-2" font-size="3" fill="#e8590c">0</text>'); }
+  let x0 = Math.min(...all.map(p => p[0]), 0) - 15, x1 = Math.max(...all.map(p => p[0]), 0) + 15, y0 = Math.min(...all.map(p => p[1]), 0) - 15, y1 = Math.max(...all.map(p => p[1]), 0) + 15;
+  x1 = Math.max(x1, x0 + 120);
+  const cy = y1 + 3, W = x1 - x0, H = y1 - y0 + 28;
+  const cart = [(model.name || 'Relevé') + ' — échelle 1:' + scale, 'Date : ' + (model.date || ''), (model.unc == null ? 'Précision non contrôlée : vérifier au mètre ruban' : 'Cotes ±' + Math.max(1, Math.round(model.unc * 100)) + ' cm')];
+  const cartouche = '<rect x="' + f(x0 + 3) + '" y="' + f(cy) + '" width="' + f(W - 6) + '" height="21" fill="none" stroke="#23252b" stroke-width="0.3"/>' +
+    cart.map((t, i) => '<text x="' + f(x0 + 6) + '" y="' + f(cy + 6 + i * 6) + '" font-size="3.5" fill="#23252b">' + E(t) + '</text>').join('');
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="' + f(W) + 'mm" height="' + f(H) + 'mm" viewBox="' + f(x0) + ' ' + f(y0) + ' ' + f(W) + ' ' + f(H) + '" font-family="sans-serif">\n<rect x="' + f(x0) + '" y="' + f(y0) + '" width="' + f(W) + '" height="' + f(H) + '" fill="#fff"/>\n' + body.join('\n') + '\n' + cartouche + '\n</svg>\n';
+}
+// END WALLS
+
 let S = null;
-const st = { view: 'plan', mode: 'pan', color: 'height', theta: 0, s: 40, tx: 0, ty: 0, ref: 0, target: -1.05, zone: 'auto', thr: -0.6, rect: null, ms: [], dens: 1.6, marg: 10, pend: null };
+const st = { view: 'plan', mode: 'pan', color: 'height', theta: 0, s: 40, tx: 0, ty: 0, ref: 0, target: -1.05, zone: 'auto', thr: -0.6, rect: null, ms: [], dens: 1.6, marg: 10, pend: null, courbes: false, murs: false };
 const cv = $('#plan'), ctx = cv.getContext('2d'), fig = $('#fig'), tip = $('#tip');
 let off = null, offDirty = true, zoneMask = null;
 
@@ -188,6 +650,7 @@ function parse(obj, metaOverride) {
 
 function load(obj, metaOverride) {
   S = parse(obj, metaOverride);
+  S.obj = obj; S.surf = null; S.an = null; S.anWant = null;   // l'analyse des parois part après le premier affichage (voir scheduleAnalysis)
   const m = S.meta;
   $('#title').textContent = m.name || 'Relevé LiDAR';
   const d = new Date(m.createdAt);
@@ -301,7 +764,6 @@ function inRect(x, z) {
   const [u, v] = toUVfixed(x, z, st.rect.theta);
   return u >= st.rect.u0 && u <= st.rect.u1 && v >= st.rect.v0 && v <= st.rect.v1;
 }
-function toUVfixed(x, z, th) { const c = Math.cos(th), s = Math.sin(th); return [c * x - s * z, s * x + c * z]; }
 function inZone(n) {
   if (st.zone === 'all') return true;
   if (st.zone === 'rect') return inRect(S.A.X[n] || 0, S.A.Z[n] || 0);
@@ -355,6 +817,7 @@ function recompute() {
   $('#info').innerHTML = info.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('');
   $('#refTxt').textContent = (S.meta.referenceY != null && Math.abs(st.ref - S.meta.referenceY) < 1e-4) ? 'le repère posé dans l\'app' : 'le niveau choisi ici (' + nf(st.ref, 3) + ' m en repère ARKit)';
   offDirty = true; draw(); drawProfile(); renderMeasures(); save();
+  scheduleAnalysis();
 }
 
 function countHoles() {
@@ -434,6 +897,7 @@ function draw() {
     ctx.setLineDash([6, 4]); ctx.strokeStyle = '#e8590c'; ctx.lineWidth = 2; ctx.beginPath();
     pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
   }
+  drawFouille();
   // Repère 0 (si posé sur un point) et mesures.
   if (st.refPt) { const [X, Y] = toS(st.refPt[0], st.refPt[1]); ctx.fillStyle = '#e8590c'; ctx.beginPath(); ctx.arc(X, Y, 6, 0, 7); ctx.fill(); ctx.fillStyle = '#fff'; ctx.font = '600 12px Barlow'; ctx.fillText('0', X - 3, Y + 4); }
   ctx.font = '600 14px "Barlow Condensed", Barlow'; ctx.lineWidth = 2;
@@ -540,7 +1004,17 @@ function drawProfile() {
     const x = m.a[0] + (m.b[0] - m.a[0]) * t / L, z = m.a[1] + (m.b[1] - m.a[1]) * t / L, n = cellAt(x, z);
     pts.push([t, n >= 0 ? rel(n) : null]);
   }
-  const ys = pts.filter(p => p[1] != null).map(p => p[1]).concat([st.target, 0]);
+  // Points de la surface (sol, biseaux, parois, surplombs) à moins de 3 cm de la ligne A-B : (distance le long, hauteur relative au 0).
+  const near = [];
+  if (S.surf) {
+    const sf = S.surf, dx = (m.b[0] - m.a[0]) / L, dz = (m.b[1] - m.a[1]) / L;
+    for (let j = 0; j < sf.n; j++) {
+      const px = sf.x[j] - m.a[0], pz = sf.z[j] - m.a[1], t = px * dx + pz * dz;
+      if (t < 0 || t > L || Math.abs(-px * dz + pz * dx) > 0.03) continue;
+      near.push([t, sf.y[j] - st.ref]);
+    }
+  }
+  const ys = pts.filter(p => p[1] != null).map(p => p[1]).concat(near.map(p => p[1]), [st.target, 0]);
   const y0 = Math.min(...ys) - .05, y1 = Math.max(...ys) + .05, pl = 52, pr = 12, pt = 14, pb = 26;
   const X = t => pl + (W - pl - pr) * t / L, Y = v => pt + (H - pt - pb) * (y1 - v) / (y1 - y0);
   let path = '', on = false;
@@ -552,6 +1026,7 @@ function drawProfile() {
     '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + Y(st.target) + '" y2="' + Y(st.target) + '" stroke="#e8590c" stroke-dasharray="5 4"/>' +
     '<text x="' + (W - pr) + '" y="' + (Y(st.target) - 5) + '" font-size="12" text-anchor="end" fill="#e8590c">niveau cible ' + esc(sg(st.target)) + ' m</text>' +
     '<path d="' + path + '" fill="none" stroke="currentColor" stroke-width="2"/>' +
+    near.filter((p, i) => i % Math.max(1, Math.ceil(near.length / 3000)) === 0).map(p => '<circle cx="' + X(p[0]).toFixed(1) + '" cy="' + Y(p[1]).toFixed(1) + '" r="1.5" fill="#e8590c" fill-opacity=".55"/>').join('') +
     '<text x="' + pl + '" y="' + (H - 6) + '" font-size="12" fill="currentColor" fill-opacity=".7">A</text><text x="' + (W - pr) + '" y="' + (H - 6) + '" font-size="12" text-anchor="end" fill="currentColor" fill-opacity=".7">B · ' + esc(nf(L)) + ' m</text>';
 }
 function renderMeasures() {
@@ -564,6 +1039,121 @@ function renderMeasures() {
   }).join('');
 }
 $('#ms').addEventListener('click', e => { const i = e.target.dataset.del; if (i != null) { st.ms.splice(+i, 1); recompute(); } });
+
+// ---------- Fouille et parois ----------
+// L'analyse (pure, bloc WALLS) tourne une fois après le chargement, puis à chaque changement du 0.
+let anTimer = 0;
+function scheduleAnalysis() {
+  if (!S || S.anWant === st.ref) return;
+  const Sx = S, ref = st.ref; Sx.anWant = ref; Sx.an = null;
+  $('#fouilleMsg').textContent = 'Analyse des parois…'; $('#fouilleBody').innerHTML = ''; $('#dxf').disabled = $('#svg').disabled = true;
+  clearTimeout(anTimer);
+  anTimer = setTimeout(() => {
+    if (S !== Sx) return;
+    try {
+      if (!Sx.surf) { Sx.surf = surfaceFromScan(Sx.obj); Sx.obj = null; }
+      Sx.an = analyze({ meta: Sx.meta }, { surf: Sx.surf, ref });
+      for (const sec of Sx.an.sections) sec.runs = outlineRuns(sec.outline);   // polylignes en coordonnées monde, calculées une fois
+      Sx.anErr = null;
+    } catch (e) { Sx.an = null; Sx.anErr = e.message; }
+    renderFouille(); draw(); drawProfile();
+  }, 30);
+}
+const SIDE_FR = { '+u': 'droite', '-u': 'gauche', '+v': 'bas', '-v': 'haut' };   // dans le plan redressé (v vers le bas de l'écran)
+const sideOfNormal = (an, nx, nz) => {   // côté du plan où se trouve la paroi dont la normale (vers l'intérieur) est (nx, nz)
+  const c = Math.cos(an.theta), s = Math.sin(an.theta), u = -(c * nx - s * nz), v = -(s * nx + c * nz);
+  return Math.abs(u) > Math.abs(v) ? (u > 0 ? '+u' : '-u') : (v > 0 ? '+v' : '-v');
+};
+function renderFouille() {
+  const body = $('#fouilleBody'), an = S && S.an;
+  if (!an) { $('#fouilleMsg').textContent = S && S.anErr ? 'Analyse impossible : ' + S.anErr : ''; body.innerHTML = ''; return; }
+  $('#fouilleMsg').textContent = '';
+  const unc = an.unc, cote = v => fmtCote(v, unc), h = [];
+  h.push('<div class="prec' + (unc == null ? ' warn' : '') + '">' + esc(unc == null ? 'Précision non contrôlée : revise le 0 en fin de scan et vérifie une cote au mètre ruban' : 'Cotes ±' + Math.max(1, Math.round(unc * 100)) + ' cm (contrôle du 0)') + '</div>');
+  const q = v => nf(v, 2).replace('-', '−');
+  if (!an.sections.length) h.push('<p class="note">Pas de fouille détectée.</p>');
+  else {
+    h.push('<table class="t"><tr><th>Profondeur</th><th>Largeur × longueur</th></tr>' +
+      an.sections.filter(c => c.width != null).map(c => '<tr><td>' + esc(nf(c.h, 2)) + ' m</td><td>' + esc(q(c.width) + ' × ' + q(c.length) + ' m') + '</td></tr>').join('') + '</table>');
+    h.push('<p class="note">Largeur = sens horizontal du plan redressé, longueur = sens vertical ; au cm près' + (unc == null ? ' (non contrôlé).' : ', ± ' + Math.max(1, Math.round(unc * 100)) + ' cm.') + '</p>');
+    if (an.slopes) {
+      const rows = Object.keys(SIDE_FR).filter(k => an.slopes[k]).map(k => { const t = an.slopes[k];
+        return '<tr><td>' + SIDE_FR[k] + '</td><td>' + esc(nf(t.deg.min, 0) + ' / ' + nf(t.deg.med, 0) + ' / ' + nf(t.deg.max, 0) + '°') + '</td><td>' + esc(nf(t.recul.med, 0) + ' cm') + '</td></tr>'; });
+      h.push('<h2 style="font-size:16px;margin-top:10px">Pente des parois</h2><table class="t"><tr><th>Côté</th><th>min / méd / max (depuis la verticale)</th><th>recul haut→bas</th></tr>' + rows.join('') + '</table>');
+      h.push('<p class="note">Entre ' + esc(nf(an.slopeFrom, 2)) + ' m et ' + esc(nf(an.slopeTo, 2)) + ' m. Positif : le trou se resserre en descendant (biseau).</p>');
+    }
+  }
+  if (an.notes) h.push('<p class="note">Murs : ' + esc(an.notes) + '.</p>');
+  else {
+    const pl = an.planes.slice().sort((a, b) => b.y1 - a.y1);
+    if (pl.length) h.push('<h2 style="font-size:16px;margin-top:10px">Plans moyens</h2><table class="t"><tr><th>Paroi</th><th>talus</th><th>bosses p5 à p95</th></tr>' + pl.map(p =>
+      '<tr><td>' + (p.y1 < 0.05 ? 'fouille ' : 'mur ') + SIDE_FR[sideOfNormal(an, p.nx, p.nz)] + (p.dedouble ? ' ⚠' : '') + '</td><td>' + esc(nf(p.talus, 1) + '°') + '</td><td>' + esc(sg(p.bosses[0], 1) + ' à ' + sg(p.bosses[1], 1) + ' cm') + '</td></tr>').join('') + '</table>');
+    if (an.dims.length) h.push('<h2 style="font-size:16px;margin-top:10px">Cotes intérieures</h2><ul class="ms">' + an.dims.map(d => '<li><span>' + esc(d.y > 0 ? 'mur à mur' : 'fouille') + '</span><span>' + esc(cote(d.dist) + (d.top != null ? ' (haut ' + fmtM(d.top) + ', bas ' + fmtM(d.bottom) + ')' : '')) + '</span></li>').join('') + '</ul>');
+    for (const d of an.dedoublements) h.push('<div class="alert">⚠ ' + esc(d.message.charAt(0).toUpperCase() + d.message.slice(1)) + '</div>');
+  }
+  body.innerHTML = h.join('');
+  $('#dxf').disabled = $('#svg').disabled = false;
+}
+function drawFouille() {
+  const an = S && S.an; if (!an) return;
+  if (st.courbes && an.sections.length) {
+    const hmin = Math.min(an.fond != null ? an.fond : -1, -0.1);
+    ctx.lineJoin = 'round'; ctx.lineWidth = 1.5; ctx.font = '600 12px "Barlow Condensed", Barlow'; ctx.textAlign = 'center';
+    for (const sec of an.sections) {
+      if (!sec.runs || !sec.runs.length) continue;
+      const col = 'rgb(' + cmap(1 + sec.h / -hmin) + ')'; ctx.strokeStyle = col;
+      let longest = sec.runs[0];
+      for (const run of sec.runs) {
+        ctx.beginPath(); run.pts.forEach((p, i) => { const [X, Y] = toS(p[0], p[1]); i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); }); if (run.closed) ctx.closePath(); ctx.stroke();
+        if (run.pts.length > longest.pts.length) longest = run;
+      }
+      const mid = longest.pts[longest.pts.length >> 1], [X, Y] = toS(mid[0], mid[1]), txt = nf(sec.h, 2);
+      ctx.lineWidth = 3; ctx.strokeStyle = getComputedStyle(document.body).backgroundColor; ctx.strokeText(txt, X, Y + 4); ctx.lineWidth = 1.5;
+      ctx.fillStyle = col; ctx.fillText(txt, X, Y + 4);
+    }
+    ctx.textAlign = 'start';
+  }
+  if (st.murs) {
+    const ink = getComputedStyle(document.body).color;
+    ctx.lineCap = 'round';
+    for (const pl of an.planes) for (const l of pl.lines) {
+      const A = toS(l.x0, l.z0), B = toS(l.x1, l.z1);
+      ctx.strokeStyle = pl.dedouble ? '#e8590c' : ink; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke();
+      if (pl.dedouble) { ctx.fillStyle = '#e8590c'; ctx.font = '600 13px Barlow'; ctx.fillText('dédoublé', (A[0] + B[0]) / 2 + 6, (A[1] + B[1]) / 2 - 6); }
+    }
+    ctx.lineCap = 'butt'; ctx.lineWidth = 1.5; ctx.font = '600 13px "Barlow Condensed", Barlow';
+    for (const d of an.dims) {
+      const A = toS(d.p0[0], d.p0[1]), B = toS(d.p1[0], d.p1[1]), txt = fmtCote(d.dist, an.unc), mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2, w = ctx.measureText(txt).width + 10;
+      ctx.strokeStyle = '#e8590c'; ctx.setLineDash([5, 3]); ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(232,89,12,.92)'; ctx.fillRect(mx - w / 2, my - 10, w, 20); ctx.fillStyle = '#fff'; ctx.fillText(txt, mx - w / 2 + 5, my + 4);
+    }
+  }
+}
+// Page publiée comme artefact Claude : les téléchargements passent par la capacité « downloads » (le SVG y est
+// permis, pas le DXF). Ouverte en local, la visionneuse télécharge directement.
+let dlCap = null;
+try { if (window.claude && typeof window.claude.use === 'function') window.claude.use('downloads').then(d => { dlCap = d; }, () => {}); } catch (e) {}
+function exportFile(ext, mime, make) {
+  const an = S && S.an; if (!an) return;
+  const m = S.meta, d = new Date(m.createdAt), model = { name: m.name || 'Relevé', date: isNaN(d) ? '' : d.toLocaleDateString('fr-FR'), theta: an.theta, zero: st.refPt, unc: an.unc, sections: an.sections, planes: an.planes, dims: an.dims };
+  const name = (String(m.name || 'releve').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'releve') + '.' + ext;
+  if (dlCap) {
+    dlCap.save({ filename: name, data: make(model) }).catch(err => {
+      const c = err && err.code;
+      if (c === 'declined') return;
+      $('#fouilleMsg').textContent = (c === 'rejected_extension' || c === 'extension_not_enabled')
+        ? 'Le format .' + ext + ' ne se télécharge pas depuis cette page : ouvre la visionneuse du dossier du scan sur ton ordinateur.'
+        : 'Téléchargement impossible ici (' + (c || 'erreur') + ').';
+    });
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([make(model)], { type: mime })), a = document.createElement('a');
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+$('#dxf').addEventListener('click', () => exportFile('dxf', 'application/dxf', toDXF));
+$('#svg').addEventListener('click', () => exportFile('svg', 'image/svg+xml', m => toSVG(m, 50)));
+$('#bCourbes').addEventListener('click', e => { st.courbes = !st.courbes; e.currentTarget.setAttribute('aria-pressed', st.courbes); draw(); });
+$('#bMurs').addEventListener('click', e => { st.murs = !st.murs; e.currentTarget.setAttribute('aria-pressed', st.murs); draw(); });
 
 // ---------- Commandes ----------
 function syncInputs() {

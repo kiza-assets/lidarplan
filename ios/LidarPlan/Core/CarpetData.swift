@@ -55,7 +55,11 @@ struct CarpetMeshData {
         // Triangles orientés vers le haut : (a, c, b) et (a, d, c).
         indices.append(contentsOf: [b, b + 2, b + 1, b, b + 3, b + 2])
         let t = (c.floorY - low) / span
-        let band = min(Self.bandCount - 1, max(0, Int(t * Float(Self.bandCount))))
+        appendBand(min(Self.bandCount - 1, max(0, Int(t * Float(Self.bandCount)))))
+    }
+
+    /// Matériau des deux triangles de la dernière tuile ajoutée (index dans la liste des matériaux).
+    mutating func appendBand(_ band: Int) {
         if compact[band] < 0 { compact[band] = bands.count; bands.append(band) }
         let m = UInt32(compact[band])
         faceMaterials.append(m)

@@ -27,6 +27,8 @@ struct LiveStats {
     var floorLow: Float = 0
     var floorHigh: Float = 0
     var hasFloor = false
+    /// Murs et parois captés (m², tuiles de 5 cm fiables) ; mis à jour toutes les 2 s environ.
+    var wallArea: Float = 0
 
     init() {}
     init(_ s: GridSnapshot) {
@@ -59,6 +61,8 @@ struct MinimapState {
 final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
     let settings: ScanSettings
     let grid: VoxelGrid
+    /// Grille fine (2 cm) des surfaces raides : murs et parois de la fouille.
+    let walls = WallGrid(cellSize: WallGrid.defaultCellSize)
     let integration: IntegrationSettings
     let floorParams = FloorParams.standard
 
@@ -87,12 +91,15 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
     @Published var errorMessage: String?
     @Published var showMesh = false { didSet { applyDebugOptions() } }
     @Published var showCarpet = true { didSet { carpet.isEnabled = showCarpet } }
+    @Published var showWallCarpet = true { didSet { wallCarpet.isEnabled = showWallCarpet } }
 
     var referenceY: Float? { referencePoint?.y }
     private(set) var referenceMode: String?
 
     private weak var arView: ARView?
-    private let queue = DispatchQueue(label: "lidarplan.integration", qos: .userInitiated)
+    /// `.workItem` : les objets temporaires du système sont libérés après chaque image (sinon ils s'accumulent,
+    /// ~300 Ko par image mesurés sur le banc sans bassin de libération).
+    private let queue = DispatchQueue(label: "lidarplan.integration", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var integrating = false
     private var snapshotPending = false
     private var gate = MotionGate()
@@ -121,6 +128,13 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
     private var carpetChunks: [CarpetChunkID: ModelEntity] = [:]
     private let carpetPlanner = CarpetPlanner()
     private lazy var carpetMaterials = CarpetMeshData.materials()
+    /// Tapis des murs : tuiles verticales sur les parois captées.
+    private let wallCarpet = Entity()
+    private var wallCarpetChunks: [CarpetChunkID: ModelEntity] = [:]
+    private let wallCarpetPlanner = WallCarpetPlanner()
+    private lazy var wallCarpetMaterials = CarpetMeshData.wallMaterials()
+    private var lastWallArea: Float = 0
+    private var lastWallAreaDate = Date.distantPast
     private var zeroMarker: Entity?
     private var zeroCapture = ZeroCapture()
     private var lastZeroSampleTime: TimeInterval = 0
@@ -173,6 +187,8 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         view.scene.addAnchor(anchor)
         anchor.addChild(carpet)
         carpet.isEnabled = showCarpet
+        anchor.addChild(wallCarpet)
+        wallCarpet.isEnabled = showWallCarpet
         applyDebugOptions()
 
         let config = ARWorldTrackingConfiguration()
@@ -459,9 +475,10 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         lastIntegratedTransform = t
         integrating = true
         let grid = self.grid
+        let walls = self.walls
         let settings = self.integration
         queue.async { [weak self] in
-            DepthIntegrator.integrate(depthFrame, into: grid, settings: settings)
+            DepthIntegrator.integrate(depthFrame, into: grid, walls: walls, settings: settings)
             DispatchQueue.main.async {
                 self?.integrating = false
                 self?.integrationsDone += 1
@@ -507,18 +524,28 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         let thermal = ProcessInfo.processInfo.thermalState
         let hot = thermal == .serious || thermal == .critical
         if hot != thermalWarning { thermalWarning = hot }
-        let wantCarpet = showCarpet && Date().timeIntervalSince(lastCarpetUpdate) > carpetInterval
+        let carpetDue = Date().timeIntervalSince(lastCarpetUpdate) > carpetInterval
+        let wantCarpet = showCarpet && carpetDue
+        let wantWallCarpet = showWallCarpet && carpetDue
+        let wantWallArea = Date().timeIntervalSince(lastWallAreaDate) > 2
+        if wantWallArea { lastWallAreaDate = Date() }
+        let previousWallArea = lastWallArea
         let grid = self.grid
+        let walls = self.walls
         let params = self.floorParams
         let planner = self.carpetPlanner
+        let wallPlanner = self.wallCarpetPlanner
         queue.async { [weak self] in
             let t0 = CFAbsoluteTimeGetCurrent()
             let snap = grid.snapshot(params: params)
             planner.noteChanged(grid.lastChangedKeys, cellSize: grid.params.cellSize)
+            wallPlanner.noteChanged(walls.takeChangedTiles(), tileSize: walls.tileSize)
             let range = HeightColormap.range(for: snap)
             let image = PlanRenderer.image(from: snap, low: range.low, high: range.high)
             let carpetData = wantCarpet ? planner.plan(snapshot: snap, low: range.low, high: range.high) : nil
-            let stats = LiveStats(snap)
+            let wallCarpetData = wantWallCarpet ? wallPlanner.plan(walls: walls) : nil
+            var stats = LiveStats(snap)
+            stats.wallArea = wantWallArea ? walls.capturedArea() : previousWallArea
             let minimap = image.map {
                 MinimapState(image: $0, minI: snap.minI, maxI: snap.maxI, minK: snap.minK, maxK: snap.maxK,
                              cellSize: snap.params.cellSize, low: range.low, high: range.high)
@@ -531,11 +558,11 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
                 // Au plus ~25 % du temps de la file d'intégration consacré au rafraîchissement.
                 self.refreshInterval = min(4, max(0.5, cost * 4))
                 self.stats = stats
+                self.lastWallArea = stats.wallArea
                 if let minimap { self.minimap = minimap }
-                if let carpetData {
-                    self.lastCarpetUpdate = Date()
-                    self.applyCarpet(carpetData)
-                }
+                if carpetData != nil || wallCarpetData != nil { self.lastCarpetUpdate = Date() }
+                if let carpetData { self.applyCarpet(carpetData) }
+                if let wallCarpetData { self.applyWallCarpet(wallCarpetData) }
             }
         }
     }
@@ -563,6 +590,28 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         }
         // La génération des maillages bloque l'affichage : on l'espace si elle devient coûteuse.
         carpetInterval = min(6, max(1.0, (CFAbsoluteTimeGetCurrent() - t0) * 15))
+    }
+
+    /// Remplace uniquement les morceaux du tapis des murs qui ont changé.
+    private func applyWallCarpet(_ update: [CarpetChunkID: CarpetMeshData]) {
+        guard !update.isEmpty else { return }
+        let all = wallCarpetMaterials
+        for (id, data) in update {
+            guard !data.isEmpty, let mesh = try? data.makeMesh() else {
+                wallCarpetChunks[id]?.removeFromParent()
+                wallCarpetChunks[id] = nil
+                continue
+            }
+            let entity: ModelEntity
+            if let existing = wallCarpetChunks[id] {
+                entity = existing
+            } else {
+                entity = ModelEntity()
+                wallCarpet.addChild(entity)
+                wallCarpetChunks[id] = entity
+            }
+            entity.model = ModelComponent(mesh: mesh, materials: data.bands.map { all[$0] })
+        }
     }
 
     // MARK: - Enregistrement
@@ -596,6 +645,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         let id = UUID()
         let folder = store.folder(for: id)
         let grid = self.grid
+        let walls = self.walls
         let params = self.floorParams
         let integration = self.integration
         let trajectory = self.trajectory
@@ -629,7 +679,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
             meta.closureDH = closure?.y
             let result: Result<ScanMeta, Error>
             do {
-                let written = try ScanExporter.write(meta: meta, grid: grid, snapshot: snap,
+                let written = try ScanExporter.write(meta: meta, grid: grid, walls: walls, snapshot: snap,
                                                      trajectory: trajectory, mesh: mesh, to: folder)
                 result = .success(written)
             } catch {

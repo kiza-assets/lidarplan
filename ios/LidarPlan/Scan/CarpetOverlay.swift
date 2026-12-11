@@ -18,6 +18,18 @@ extension CarpetMeshData {
         }
     }
 
+    /// Matériaux du tapis des murs : 0 = bleu clair (peu de points, à repasser), 1 = bleu franc (bien vu).
+    @MainActor
+    static func wallMaterials() -> [RealityKit.Material] {
+        [(UIColor(red: 0.55, green: 0.80, blue: 1.0, alpha: 1), Float(0.35)),
+         (UIColor(red: 0.10, green: 0.40, blue: 0.95, alpha: 1), Float(0.55))].map { color, opacity in
+            var m = UnlitMaterial(color: color)
+            m.blending = .transparent(opacity: .init(floatLiteral: opacity))
+            if #available(iOS 18.0, *) { m.faceCulling = .none }
+            return m
+        }
+    }
+
     @MainActor
     func makeMesh() throws -> MeshResource? {
         guard !isEmpty else { return nil }

@@ -47,9 +47,26 @@ enum DepthIntegrator {
         return SIMD3<Float>(w.x, w.y, w.z)
     }
 
-    /// Ajoute les points d'une image de profondeur à la grille. Renvoie le nombre de points retenus.
+    /// Un point va aussi dans la grille des murs si sa normale est à moins de 30° de l'horizontale
+    /// (|n.y| < 0,5). La normale d'un point (différences à ±2 px) est bruitée : le tri est statistique, pas une
+    /// coupure nette. Au banc, une paroi en biseau à 45° donne encore les trois quarts des cases d'une paroi
+    /// verticale, et le sol presque rien (0,1 % de cases hors mur). La grille du sol garde de toute façon le
+    /// barycentre de chaque couche de 2 cm, pentes douces comprises.
+    /// Variable pour que le banc puisse essayer d'autres seuils ; l'app ne la modifie pas.
+    static var wallNormalMaxY: Float = 0.5
+    /// Les normales ne sont calculées qu'un pixel retenu sur `wallEvery` dans chaque direction :
+    /// la grille fine reçoit encore des dizaines de points par cellule sur un scan, pour 4× moins de calcul.
+    static let wallEvery = 2
+    /// Écart en pixels des voisins qui servent à calculer la normale (±2 px : moins de bruit qu'à ±1).
+    static let normalSpan = 2
+    /// Au-delà, la normale d'un sol vu en rasant devient trop bruitée : on ne classe plus « mur ».
+    static let wallMaxRange: Float = 2.5
+
+    /// Ajoute les points d'une image de profondeur à la grille (et à la grille des murs si fournie).
+    /// Renvoie le nombre de points retenus.
     @discardableResult
-    static func integrate(_ f: DepthFrame, into grid: VoxelGrid, settings s: IntegrationSettings) -> Int {
+    static func integrate(_ f: DepthFrame, into grid: VoxelGrid, walls: WallGrid? = nil,
+                          settings s: IntegrationSettings) -> Int {
         let fx = f.intrinsics[0][0], fy = f.intrinsics[1][1]
         let cx = f.intrinsics[2][0], cy = f.intrinsics[2][1]
         guard fx > 0, fy > 0, f.width > 2, f.height > 2,
@@ -60,12 +77,24 @@ enum DepthIntegrator {
         let w = f.width, h = f.height
         let step = max(1, s.stride)
         var added = 0
+        let t = f.cameraTransform
+        let R = simd_float3x3(SIMD3(t.columns.0.x, t.columns.0.y, t.columns.0.z),
+                              SIMD3(t.columns.1.x, t.columns.1.y, t.columns.1.z),
+                              SIMD3(t.columns.2.x, t.columns.2.y, t.columns.2.z))
+        let ns = normalSpan
+        /// Point en repère caméra (x à droite, y en haut, -z devant).
+        @inline(__always) func cam(_ px: Int, _ py: Int, _ d: Float) -> SIMD3<Float> {
+            let u = (Float(px) + 0.5) * sx, v = (Float(py) + 0.5) * sy
+            return SIMD3((u - cx) / fx * d, -(v - cy) / fy * d, -d)
+        }
 
+        let we = wallEvery
         f.depth.withUnsafeBufferPointer { D in
             f.confidence.withUnsafeBufferPointer { C in
-                var y = 1
+                var y = 1, yi = 0
                 while y < h - 1 {
-                    var x = 1
+                    var x = 1, xi = 0
+                    let wallRow = yi % we == 0
                     while x < w - 1 {
                         let idx = y * w + x
                         let d = D[idx]
@@ -74,14 +103,36 @@ enum DepthIntegrator {
                             if abs(D[idx - 1] - d) <= lim, abs(D[idx + 1] - d) <= lim,
                                abs(D[idx - w] - d) <= lim, abs(D[idx + w] - d) <= lim {
                                 let p = worldPoint(px: x, py: y, depth: d, fx: fx, fy: fy, cx: cx, cy: cy,
-                                                   sx: sx, sy: sy, transform: f.cameraTransform)
+                                                   sx: sx, sy: sy, transform: t)
                                 grid.add(p)
                                 added += 1
+                                // Normale par différences centrales à ±2 px ; surface quasi verticale → grille des murs.
+                                if let walls, wallRow, xi % we == 0, d < wallMaxRange,
+                                   x >= ns, x < w - ns, y >= ns, y < h - ns {
+                                    let iL = idx - ns, iR = idx + ns, iU = idx - ns * w, iD = idx + ns * w
+                                    let dL = D[iL], dR = D[iR], dU = D[iU], dD = D[iD]
+                                    let lim2 = 2 * lim
+                                    if C[iL] >= s.minConfidence, C[iR] >= s.minConfidence,
+                                       C[iU] >= s.minConfidence, C[iD] >= s.minConfidence,
+                                       abs(dL - d) <= lim2, abs(dR - d) <= lim2, abs(dU - d) <= lim2, abs(dD - d) <= lim2 {
+                                        var n = simd_cross(cam(x + ns, y, dR) - cam(x - ns, y, dL),
+                                                           cam(x, y + ns, dD) - cam(x, y - ns, dU))
+                                        // Orientée vers l'iPhone (origine du repère caméra).
+                                        if simd_dot(n, cam(x, y, d)) > 0 { n = -n }
+                                        let len = simd_length(n)
+                                        if len > 1e-9 {
+                                            let nw = R * (n / len)
+                                            if abs(nw.y) < wallNormalMaxY { walls.add(p, normal: nw) }
+                                        }
+                                    }
+                                }
                             }
                         }
                         x += step
+                        xi += 1
                     }
                     y += step
+                    yi += 1
                 }
             }
         }

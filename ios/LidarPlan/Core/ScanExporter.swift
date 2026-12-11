@@ -34,6 +34,10 @@ struct ScanMeta: Codable, Identifiable, Equatable {
     /// et écart à plat (m) entre le 0 d'origine et le point revisé.
     var closureDY: Float? = nil
     var closureDH: Float? = nil
+    /// Grille fine des murs (0.3) : pas (m), nombre de cellules exportées, surface captée (m², tuiles de 5 cm).
+    var wallCell: Float? = nil
+    var wallCellCount: Int? = nil
+    var wallArea: Float? = nil
 }
 
 extension ScanMeta {
@@ -48,6 +52,7 @@ extension ScanMeta {
         if let v = referenceSpread, !v.isFinite { m.referenceSpread = nil }
         if let v = closureDY, !v.isFinite { m.closureDY = nil }
         if let v = closureDH, !v.isFinite { m.closureDH = nil }
+        if let v = wallArea, !v.isFinite { m.wallArea = nil }
         if !durationSeconds.isFinite { m.durationSeconds = 0 }
         return m
     }
@@ -76,7 +81,8 @@ struct MeshExport {
 enum ScanExporter {
 
     static let formatName = "lidarplan-scan"
-    static let formatVersion = 1
+    /// 2 : ajout de la grille fine des murs (`walls`). La version 1 reste lisible par la visionneuse.
+    static let formatVersion = 2
     /// Une case n'est exportée que si elle a reçu au moins ce nombre de points (anti-bruit).
     static let minVoxelCount: UInt32 = 2
 
@@ -87,7 +93,7 @@ enum ScanExporter {
     /// un enregistrement interrompu ne peut pas apparaître comme valide.
     /// Renvoie les métadonnées réellement écrites (compteurs = entrées présentes dans les fichiers).
     @discardableResult
-    static func write(meta inputMeta: ScanMeta, grid: VoxelGrid, snapshot: GridSnapshot,
+    static func write(meta inputMeta: ScanMeta, grid: VoxelGrid, walls: WallGrid? = nil, snapshot: GridSnapshot,
                       trajectory: [SIMD4<Float>], mesh: MeshExport?, to folder: URL) throws -> ScanMeta {
         let fm = FileManager.default
         let tmp = folder.deletingLastPathComponent()
@@ -101,6 +107,13 @@ enum ScanExporter {
         meta.voxelCount = exported
         meta.columnCount = snapshot.columns.count
         meta.hasMesh = !(mesh?.isEmpty ?? true)
+        if let walls {
+            var n = 0
+            walls.forEachCell { _, c in if c.isReliable { n += 1 } }
+            meta.wallCell = walls.cellSize
+            meta.wallCellCount = n
+            meta.wallArea = walls.capturedArea()
+        }
 
         do {
             let encoder = JSONEncoder()
@@ -108,7 +121,7 @@ enum ScanExporter {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let metaData = try encoder.encode(meta)
 
-            try scanJSON(metaData: metaData, grid: grid, snapshot: snapshot, trajectory: trajectory)
+            try scanJSON(metaData: metaData, grid: grid, walls: walls, snapshot: snapshot, trajectory: trajectory)
                 .write(to: tmp.appendingPathComponent("scan.json"))
             try floorCSV(snapshot: snapshot, referenceY: meta.referenceY)
                 .write(to: tmp.appendingPathComponent("floor.csv"))
@@ -137,10 +150,10 @@ enum ScanExporter {
     }
 
     /// scan.json — format compact, coordonnées en millimètres entiers.
-    static func scanJSON(metaData: Data, grid: VoxelGrid, snapshot: GridSnapshot,
+    static func scanJSON(metaData: Data, grid: VoxelGrid, walls: WallGrid? = nil, snapshot: GridSnapshot,
                          trajectory: [SIMD4<Float>]) -> Data {
         var out = String()
-        out.reserveCapacity(grid.voxelCount * 40 + snapshot.columns.count * 40 + 4096)
+        out.reserveCapacity(grid.voxelCount * 40 + snapshot.columns.count * 40 + (walls?.cellCount ?? 0) * 36 + 4096)
         out += "{\n\"format\":\"\(formatName)\",\n\"version\":\(formatVersion),\n"
         out += "\"units\":\"mm\",\n"
         out += "\"axes\":\"repere ARKit : y vertical vers le haut (gravite), x et z horizontaux, origine = debut du scan\",\n"
@@ -173,6 +186,22 @@ enum ScanExporter {
             out += "[\(c.i),\(c.k),\(mm(c.x)),\(mm(c.z)),\(mm(c.floorY)),\(c.floorCount),\(c.isWall ? 1 : 0),\(mm(c.topY)),\(mm(c.structureHeight)),\(mm(c.wallX)),\(mm(c.wallZ))]"
         }
         out += "\n],\n"
+
+        // Murs (grille fine) : [x_mm, y_mm, z_mm, nb_points, nx·1000, nz·1000] — barycentre exact et normale
+        // horizontale moyenne (orientée vers l'iPhone) de chaque cellule de surface verticale.
+        if let walls {
+            out += "\"wall_fields\":[\"x\",\"y\",\"z\",\"count\",\"nx\",\"nz\"],\n\"walls\":[\n"
+            first = true
+            walls.forEachCell { k, c in
+                guard c.isReliable else { return }
+                let p = WallGrid.centroid(key: k, c, size: walls.cellSize)
+                let n = WallGrid.normal(c)
+                if !first { out += ",\n" }
+                first = false
+                out += "[\(mm(p.x)),\(mm(p.y)),\(mm(p.z)),\(c.count),\(Int((n.x * 1000).rounded())),\(Int((n.y * 1000).rounded()))]"
+            }
+            out += "\n],\n"
+        }
 
         // Trajet de la caméra : [t_ms, x, y, z].
         out += "\"trajectory_fields\":[\"t_ms\",\"x\",\"y\",\"z\"],\n\"trajectory\":["
