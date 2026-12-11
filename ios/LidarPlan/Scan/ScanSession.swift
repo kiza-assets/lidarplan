@@ -1,0 +1,526 @@
+import ARKit
+import RealityKit
+import SwiftUI
+import simd
+
+/// Réglages choisis avant un scan.
+struct ScanSettings: Equatable {
+    var name: String
+    var cellSize: Float = 0.10
+    var minConfidence: UInt8 = 2
+    var maxRange: Float = 3.5
+    /// Le scan commence par la prise du point 0 (niveau fini) : rien n'est enregistré avant.
+    var startAtZero = true
+}
+
+/// Chiffres affichés pendant le scan.
+struct LiveStats {
+    var pointCount = 0
+    var columnCount = 0
+    var floorArea: Float = 0
+    var footprintLength: Float = 0
+    var footprintWidth: Float = 0
+    var floorMin: Float = 0
+    var floorMax: Float = 0
+    var floorLow: Float = 0
+    var floorHigh: Float = 0
+    var hasFloor = false
+
+    init() {}
+    init(_ s: GridSnapshot) {
+        pointCount = s.pointCount
+        columnCount = s.columns.count
+        floorArea = s.floorArea
+        footprintLength = s.footprintLength
+        footprintWidth = s.footprintWidth
+        floorMin = s.floorMin; floorMax = s.floorMax
+        floorLow = s.floorLow; floorHigh = s.floorHigh
+        hasFloor = s.floorColumnCount > 0
+    }
+}
+
+/// Image de la mini-carte et son placement dans le repère monde.
+struct MinimapState {
+    var image: CGImage
+    var minI: Int32
+    var maxI: Int32
+    var minK: Int32
+    var maxK: Int32
+    var cellSize: Float
+    var low: Float
+    var high: Float
+}
+
+/// Le moteur d'un scan : reçoit les images ARKit, alimente la grille sur une file dédiée,
+/// publie la mini-carte, le tapis AR et les chiffres, puis enregistre le résultat.
+@MainActor
+final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
+    let settings: ScanSettings
+    let grid: VoxelGrid
+    let integration: IntegrationSettings
+    let floorParams = FloorParams.standard
+
+    @Published private(set) var isRecording = true
+    @Published private(set) var trackingMessage: String? = "Initialisation : bouge doucement l'iPhone"
+    @Published private(set) var stats = LiveStats()
+    @Published private(set) var minimap: MinimapState?
+    @Published private(set) var cameraXZ: SIMD2<Float> = .zero
+    /// Direction de visée dans le plan (radians, repère de la carte : x à droite, z vers le bas).
+    @Published private(set) var cameraHeading: Float = -.pi / 2
+    @Published private(set) var referencePoint: SIMD3<Float>?
+    /// Dispersion des mesures du 0 (m), quand il a été pris au départ.
+    @Published private(set) var referenceSpread: Float?
+    @Published private(set) var aimPoint: SIMD3<Float>?
+    /// Étape « départ au point 0 » : on attend que l'utilisateur vise son 0 sans bouger.
+    @Published private(set) var awaitingZero = false
+    @Published private(set) var zeroProgress: Float = 0
+    @Published private(set) var zeroHint = "Vise ton point 0 avec la croix, à 30–60 cm"
+    /// Contrôle de dérive en revisant le 0 : (écart vertical, écart à plat) en mètres.
+    @Published private(set) var closure: SIMD2<Float>?
+    @Published private(set) var recordingSeconds: TimeInterval = 0
+    @Published private(set) var isSaving = false
+    /// Vrai dès qu'on a appuyé sur « Terminer » : la session ARKit est arrêtée, on ne peut plus que (ré)enregistrer.
+    @Published private(set) var sessionEnded = false
+    @Published private(set) var thermalWarning = false
+    @Published var errorMessage: String?
+    @Published var showMesh = false { didSet { applyDebugOptions() } }
+    @Published var showCarpet = true { didSet { carpet.isEnabled = showCarpet } }
+
+    var referenceY: Float? { referencePoint?.y }
+    private(set) var referenceMode: String?
+
+    private weak var arView: ARView?
+    private let queue = DispatchQueue(label: "lidarplan.integration", qos: .userInitiated)
+    private var integrating = false
+    private var snapshotPending = false
+    private var gate = MotionGate()
+    private var trackingNormal = false
+    private var lastIntegrationTime: TimeInterval = 0
+    private var lastAimTime: TimeInterval = 0
+    private var lastPoseUITime: TimeInterval = 0
+    private var lastTrajectoryTime: TimeInterval = -1
+    private var lastFrameTime: TimeInterval?
+    /// Temps d'enregistrement exact ; `recordingSeconds` (publié) n'est rafraîchi qu'à chaque seconde
+    /// pour ne pas redessiner l'écran 60 fois par seconde.
+    private var recordedTime: TimeInterval = 0
+    private var trajectory: [SIMD4<Float>] = []
+    private let startDate = Date()
+    private var refreshTimer: Timer?
+    private var lastRefresh = Date.distantPast
+    private var lastCarpetUpdate = Date.distantPast
+    /// Intervalles adaptés au coût mesuré (une grande zone ne doit pas étouffer l'intégration).
+    private var refreshInterval: TimeInterval = 0.5
+    private var carpetInterval: TimeInterval = 1.5
+    private var savedMesh: MeshExport?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private let anchor = AnchorEntity(world: .zero)
+    /// Parent des morceaux du tapis (un ModelEntity par carré de 2 m).
+    private let carpet = Entity()
+    private var carpetChunks: [CarpetChunkID: ModelEntity] = [:]
+    private let carpetPlanner = CarpetPlanner()
+    private lazy var carpetMaterials = CarpetMeshData.materials()
+    private var zeroMarker: Entity?
+    private var zeroCapture = ZeroCapture()
+    private var lastZeroSampleTime: TimeInterval = 0
+    /// Pose de la dernière image intégrée : une image prise sans bouger n'apporte rien, on la saute.
+    private var lastIntegratedTransform: simd_float4x4?
+
+    /// Intégration à 20 images/s au plus (le LiDAR en fournit 60).
+    private let integrationInterval: TimeInterval = 1.0 / 20
+
+    init(settings: ScanSettings) {
+        self.settings = settings
+        self.grid = VoxelGrid(params: GridParams(cellSize: settings.cellSize, layerHeight: 0.02))
+        var integ = IntegrationSettings()
+        integ.minConfidence = settings.minConfidence
+        integ.maxRange = settings.maxRange
+        self.integration = integ
+        super.init()
+        awaitingZero = settings.startAtZero
+        isRecording = !settings.startAtZero
+    }
+
+    // MARK: - Cycle de vie
+
+    func attach(to view: ARView) {
+        arView = view
+        view.session.delegate = self
+        view.environment.sceneUnderstanding.options = []
+        view.scene.addAnchor(anchor)
+        anchor.addChild(carpet)
+        carpet.isEnabled = showCarpet
+        applyDebugOptions()
+
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.environmentTexturing = .none
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        } else {
+            errorMessage = "Cet appareil n'a pas de LiDAR : le scan est impossible."
+        }
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+    }
+
+    func stop() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        arView?.session.pause()
+    }
+
+    func toggleRecording() {
+        guard !sessionEnded, !awaitingZero else { return }
+        isRecording.toggle()
+    }
+
+    func setReferenceAtAim() {
+        if let p = aimPoint { applyReference(p, mode: "visee", spread: nil) }
+    }
+
+    func clearReference() {
+        referencePoint = nil
+        referenceMode = nil
+        referenceSpread = nil
+        closure = nil
+        zeroMarker?.removeFromParent()
+        zeroMarker = nil
+    }
+
+    private func applyReference(_ p: SIMD3<Float>, mode: String, spread: Float?) {
+        referencePoint = p
+        referenceMode = mode
+        referenceSpread = spread
+        closure = nil
+        if zeroMarker == nil {
+            let m = makeZeroMarker()
+            anchor.addChild(m)
+            zeroMarker = m
+        }
+        zeroMarker?.position = p
+    }
+
+    // MARK: - Départ au point 0
+
+    /// Prend le 0 tout de suite (au moins 5 mesures cohérentes, sinon la dernière visée).
+    func captureZeroNow() {
+        guard awaitingZero else { return }
+        if let step = zeroCapture.capture() {
+            apply(step)
+        } else if let p = aimPoint {
+            applyReference(p, mode: "depart", spread: nil)
+            startRecordingAfterZero()
+        }
+    }
+
+    /// Commencer sans point 0 (on pourra le poser plus tard avec « 0 ici »).
+    func skipZero() {
+        guard awaitingZero else { return }
+        startRecordingAfterZero()
+    }
+
+    private func startRecordingAfterZero() {
+        zeroCapture.reset()
+        awaitingZero = false
+        isRecording = true
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    /// Applique le résultat d'une mesure de l'étape du 0 (consigne, avancement ou 0 pris).
+    private func apply(_ step: ZeroCapture.Step) {
+        switch step {
+        case .hint(let h):
+            if zeroProgress != 0 { zeroProgress = 0 }
+            if zeroHint != h { zeroHint = h }
+        case .progress(let f, let h):
+            zeroProgress = f
+            if zeroHint != h { zeroHint = h }
+        case .captured(let p, let spread):
+            zeroProgress = 1
+            applyReference(p, mode: "depart", spread: spread)
+            startRecordingAfterZero()
+        }
+    }
+
+    /// En fin de scan, viser à nouveau le point 0 mesure la dérive accumulée.
+    private func noteClosure(_ p: SIMD3<Float>?) {
+        guard let p, let ref = referencePoint, isRecording, recordedTime > 20 else { return }
+        let dh = simd_length(SIMD2(p.x - ref.x, p.z - ref.z))
+        if dh < 0.05 { closure = SIMD2(p.y - ref.y, dh) }
+    }
+
+    private func applyDebugOptions() {
+        arView?.debugOptions = showMesh ? [.showSceneUnderstanding] : []
+    }
+
+    // MARK: - Images ARKit (file principale)
+
+    nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        MainActor.assumeIsolated { self.handle(frame) }
+    }
+
+    nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
+        MainActor.assumeIsolated {
+            self.errorMessage = "Erreur ARKit : \(error.localizedDescription)"
+        }
+    }
+
+    nonisolated func sessionWasInterrupted(_ session: ARSession) {
+        MainActor.assumeIsolated {
+            self.trackingNormal = false
+            self.trackingMessage = "Session interrompue : reste dans l'app pendant le scan"
+        }
+    }
+
+    nonisolated func sessionInterruptionEnded(_ session: ARSession) {
+        MainActor.assumeIsolated {
+            self.gate.reset()
+            self.trackingMessage = "Reprise : reviens vers une zone déjà scannée"
+        }
+    }
+
+    nonisolated func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
+
+    private func handle(_ frame: ARFrame) {
+        let cam = frame.camera
+        let t = cam.transform
+        let ts = frame.timestamp
+        updateTracking(cam.trackingState)
+
+        // Temps d'enregistrement effectif.
+        if let last = lastFrameTime, isRecording, trackingNormal {
+            recordedTime += min(0.2, max(0, ts - last))
+            if Int(recordedTime) != Int(recordingSeconds) { recordingSeconds = recordedTime }
+        }
+        lastFrameTime = ts
+
+        // Position et cap pour la mini-carte (10 fois par seconde suffit).
+        if ts - lastPoseUITime > 0.1 {
+            lastPoseUITime = ts
+            cameraXZ = SIMD2(t.columns.3.x, t.columns.3.z)
+            let fwd = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
+            if abs(fwd.x) + abs(fwd.z) > 0.05 { cameraHeading = atan2(fwd.z, fwd.x) }
+        }
+
+        let wantAim = ts - lastAimTime > 0.25
+        let wantZero = awaitingZero && trackingNormal && ts - lastZeroSampleTime >= 1.0 / 15
+        var wantIntegration = isRecording && trackingNormal && !integrating && ts - lastIntegrationTime >= integrationInterval
+        // Image prise sans bouger (< 1 cm, < 1°) : elle n'apporte presque rien, on économise la batterie.
+        if wantIntegration, let last = lastIntegratedTransform, ts - lastIntegrationTime < 0.5 {
+            let dp = simd_length(SIMD3(t.columns.3.x - last.columns.3.x, t.columns.3.y - last.columns.3.y,
+                                       t.columns.3.z - last.columns.3.z))
+            let cosA = simd_dot(SIMD3(t.columns.2.x, t.columns.2.y, t.columns.2.z),
+                                SIMD3(last.columns.2.x, last.columns.2.y, last.columns.2.z))
+            if dp < 0.01 && cosA > 0.99985 { wantIntegration = false }
+        }
+        guard wantAim || wantZero || wantIntegration else { return }
+        guard let depthFrame = DepthFrame(frame: frame) else { return }
+
+        if wantAim || wantZero {
+            let p = DepthIntegrator.centerPoint(depthFrame)
+            if wantAim {
+                lastAimTime = ts
+                aimPoint = p
+                noteClosure(p)
+            }
+            if wantZero {
+                lastZeroSampleTime = ts
+                apply(zeroCapture.add(p, camera: SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)))
+            }
+        }
+
+        if isRecording && trackingNormal && ts - lastTrajectoryTime > 0.2 {
+            lastTrajectoryTime = ts
+            trajectory.append(SIMD4(t.columns.3.x, t.columns.3.y, t.columns.3.z, Float(recordedTime)))
+        }
+
+        guard wantIntegration else { return }
+        guard gate.accept(transform: t, time: ts) else { return }
+        lastIntegrationTime = ts
+        lastIntegratedTransform = t
+        integrating = true
+        let grid = self.grid
+        let settings = self.integration
+        queue.async { [weak self] in
+            DepthIntegrator.integrate(depthFrame, into: grid, settings: settings)
+            DispatchQueue.main.async { self?.integrating = false }
+        }
+    }
+
+    private func updateTracking(_ state: ARCamera.TrackingState) {
+        var message: String?
+        var normal = false
+        switch state {
+        case .normal:
+            normal = true
+        case .notAvailable:
+            message = "Suivi indisponible"
+        case .limited(let reason):
+            switch reason {
+            case .initializing: message = "Initialisation : bouge doucement l'iPhone"
+            case .excessiveMotion: message = "Trop rapide : ralentis"
+            case .insufficientFeatures: message = "Pas assez de repères : éclaire ou vise des zones texturées"
+            case .relocalizing: message = "Relocalisation : reviens vers une zone déjà scannée"
+            @unknown default: message = "Suivi limité"
+            }
+        }
+        // Retour au suivi normal (après relocalisation) : on ne juge pas la vitesse sur le saut de pose.
+        if normal && !trackingNormal { gate.reset() }
+        trackingNormal = normal
+        if message != trackingMessage { trackingMessage = message }
+    }
+
+    // MARK: - Rafraîchissement de la carte et du tapis AR (2 fois par seconde)
+
+    private func refresh() {
+        guard !snapshotPending, !isSaving, !sessionEnded,
+              Date().timeIntervalSince(lastRefresh) >= refreshInterval else { return }
+        lastRefresh = Date()
+        snapshotPending = true
+        let thermal = ProcessInfo.processInfo.thermalState
+        let hot = thermal == .serious || thermal == .critical
+        if hot != thermalWarning { thermalWarning = hot }
+        let wantCarpet = showCarpet && Date().timeIntervalSince(lastCarpetUpdate) > carpetInterval
+        let grid = self.grid
+        let params = self.floorParams
+        let planner = self.carpetPlanner
+        queue.async { [weak self] in
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let snap = grid.snapshot(params: params)
+            planner.noteChanged(grid.lastChangedKeys, cellSize: grid.params.cellSize)
+            let range = HeightColormap.range(for: snap)
+            let image = PlanRenderer.image(from: snap, low: range.low, high: range.high)
+            let carpetData = wantCarpet ? planner.plan(snapshot: snap, low: range.low, high: range.high) : nil
+            let stats = LiveStats(snap)
+            let minimap = image.map {
+                MinimapState(image: $0, minI: snap.minI, maxI: snap.maxI, minK: snap.minK, maxK: snap.maxK,
+                             cellSize: snap.params.cellSize, low: range.low, high: range.high)
+            }
+            let cost = CFAbsoluteTimeGetCurrent() - t0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.snapshotPending = false
+                // Au plus ~25 % du temps de la file d'intégration consacré au rafraîchissement.
+                self.refreshInterval = min(4, max(0.5, cost * 4))
+                self.stats = stats
+                if let minimap { self.minimap = minimap }
+                if let carpetData {
+                    self.lastCarpetUpdate = Date()
+                    self.applyCarpet(carpetData)
+                }
+            }
+        }
+    }
+
+    /// Remplace uniquement les morceaux du tapis qui ont changé.
+    private func applyCarpet(_ update: [CarpetChunkID: CarpetMeshData]) {
+        guard !update.isEmpty else { return }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let all = carpetMaterials
+        for (id, data) in update {
+            guard !data.isEmpty, let mesh = try? data.makeMesh() else {
+                carpetChunks[id]?.removeFromParent()
+                carpetChunks[id] = nil
+                continue
+            }
+            let entity: ModelEntity
+            if let existing = carpetChunks[id] {
+                entity = existing
+            } else {
+                entity = ModelEntity()
+                carpet.addChild(entity)
+                carpetChunks[id] = entity
+            }
+            entity.model = ModelComponent(mesh: mesh, materials: data.bands.map { all[$0] })
+        }
+        // La génération des maillages bloque l'affichage : on l'espace si elle devient coûteuse.
+        carpetInterval = min(6, max(1.0, (CFAbsoluteTimeGetCurrent() - t0) * 15))
+    }
+
+    // MARK: - Enregistrement
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    func finish(into store: ScanStore, completion: @escaping (Result<ScanMeta, Error>) -> Void) {
+        guard !isSaving else { return }
+        isSaving = true
+        isRecording = false
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+
+        // Le maillage n'est lu qu'une fois (au premier appui) : un nouvel essai réutilise la même copie.
+        if !sessionEnded {
+            sessionEnded = true
+            let anchors = arView?.session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+            savedMesh = MeshExport(anchors: anchors)
+            arView?.session.pause()
+        }
+        let mesh = savedMesh
+        // Laisse le temps de finir l'écriture si l'iPhone passe en arrière-plan.
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "lidarplan.save") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundTask() }
+        }
+
+        let id = UUID()
+        let folder = store.folder(for: id)
+        let grid = self.grid
+        let params = self.floorParams
+        let integration = self.integration
+        let trajectory = self.trajectory
+        let reference = self.referenceY
+        let referencePoint = self.referencePoint
+        let referenceMode = self.referenceMode
+        let referenceSpread = self.referenceSpread
+        let closure = self.closure
+        let duration = self.recordedTime
+        let created = self.startDate
+        let name = settings.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ScanStore.defaultName(for: created) : settings.name
+        let device = DeviceInfo.model
+        let version = DeviceInfo.appVersion
+
+        queue.async {
+            let snap = grid.snapshot(params: params)
+            var meta = ScanMeta(id: id, name: name, createdAt: created, durationSeconds: duration,
+                                grid: grid.params, integration: integration,
+                                pointCount: grid.pointCount, voxelCount: grid.voxelCount,
+                                columnCount: grid.columnCount, floorArea: snap.floorArea,
+                                footprintLength: snap.footprintLength, footprintWidth: snap.footprintWidth,
+                                referenceY: reference,
+                                floorMin: snap.floorMin, floorMax: snap.floorMax,
+                                floorLow: snap.floorLow, floorHigh: snap.floorHigh,
+                                hasMesh: !(mesh?.isEmpty ?? true), device: device, appVersion: version)
+            meta.referencePoint = referencePoint.map { [$0.x, $0.y, $0.z] }
+            meta.referenceMode = referenceMode
+            meta.referenceSpread = referenceSpread
+            meta.closureDY = closure?.x
+            meta.closureDH = closure?.y
+            let result: Result<ScanMeta, Error>
+            do {
+                let written = try ScanExporter.write(meta: meta, grid: grid, snapshot: snap,
+                                                     trajectory: trajectory, mesh: mesh, to: folder)
+                result = .success(written)
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                self.isSaving = false
+                self.endBackgroundTask()
+                completion(result)
+            }
+        }
+    }
+}

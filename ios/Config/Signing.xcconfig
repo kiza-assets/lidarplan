@@ -1,0 +1,6 @@
+// Signature de l'app : l'identifiant d'équipe Apple vient de Local.xcconfig (non versionné).
+// Crée ios/Config/Local.xcconfig avec une seule ligne :
+//     DEVELOPMENT_TEAM = TON_IDENTIFIANT_D_EQUIPE
+// (Xcode › Réglages › Comptes › ton Apple ID : l'équipe « Personal Team » suffit.)
+DEVELOPMENT_TEAM =
+#include? "Local.xcconfig"

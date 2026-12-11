@@ -1,0 +1,31 @@
+{
+  "appVersion" : "tests",
+  "columnCount" : 3747,
+  "createdAt" : "2026-12-11T10:42:08Z",
+  "device" : "simulateur",
+  "durationSeconds" : 25.8,
+  "floorArea" : 35.63,
+  "floorHigh" : 0.0007606249,
+  "floorLow" : -1.1943594,
+  "floorMax" : 0.00956738,
+  "floorMin" : -1.227524,
+  "footprintLength" : 7.935208,
+  "footprintWidth" : 5.5583243,
+  "grid" : {
+    "cellSize" : 0.1,
+    "layerHeight" : 0.02
+  },
+  "hasMesh" : false,
+  "id" : "C0FD6487-C154-4027-8A16-C637E814F6C4",
+  "integration" : {
+    "edgeThreshold" : 0.05,
+    "maxRange" : 3.5,
+    "minConfidence" : 2,
+    "minRange" : 0.3,
+    "stride" : 2
+  },
+  "name" : "Fouille simulée 10 cm",
+  "pointCount" : 2014240,
+  "referenceY" : 0,
+  "voxelCount" : 26958
+}

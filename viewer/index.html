@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plan LiDAR</title>
+<meta name="claude:search" content="Visionneuse de relevé LiDAR : plan vu de dessus d'un sol ou d'une fouille scannée à l'iPhone, coloré par hauteur, avec mesures de distances, coupe, niveau de référence réglable et calcul du volume de gravier à apporter. Vue 3D du nuage de cases. Ressemble à un plan de géomètre ou à un relevé topographique.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE  : outil de chantier, précis et sobre, chiffres d'abord.
+   IDEA   : un relevé de géomètre — plan coté sur papier, cartouche à droite.
+   PICTURE: le plan lui-même, grand, coloré par hauteur, quadrillé au mètre.
+   COLOUR+TYPE : papier blanc, encre bleu nuit #14213d, orange chantier #e8590c pour les cotes ; Barlow / Barlow Condensed.
+   LAYOUT : plan à gauche (≈ 65 %), cartouche à droite ; empilé sous 900 px. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1420);--paper:light-dark(#f6f7f9,#151c2b);--ink:light-dark(#14213d,#e7ecf5);--mute:light-dark(#5b6578,#9aa6bb);--line:light-dark(#dfe3ea,#2a3448);--acc:#e8590c;--wall:light-dark(#23252b,#c9ced8)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Barlow,system-ui,sans-serif;overflow-x:clip}
+h1,h2,.num{font-family:"Barlow Condensed",Barlow,sans-serif}
+h1{font-size:clamp(28px,4vw,42px);line-height:1.05;margin:0;text-wrap:balance;font-weight:600}
+h2{font-size:19px;margin:0 0 8px;font-weight:600}
+.top{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:end;justify-content:space-between;padding:20px max(3vw,14px) 12px;border-bottom:1px solid var(--line)}
+.sub{color:var(--mute);font-size:14px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:0}
+@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr)}}
+.stage{padding:10px max(2vw,10px) 16px;border-right:1px solid var(--line)}
+.panel{padding:14px 16px 24px;background:var(--paper)}
+.panel section{padding:12px 0;border-bottom:1px solid var(--line)}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+button,select,input{font:inherit;font-size:15px;color:var(--ink)}
+button{min-height:40px;padding:0 12px;border:1px solid var(--line);background:var(--bg);border-radius:8px;cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+input[type=number],select{min-height:40px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);width:100%}
+input[type=range]{accent-color:var(--acc)}
+label.f{display:grid;grid-template-columns:1fr 150px;gap:8px;align-items:center;font-size:15px;margin:6px 0}
+.fig{position:relative;height:min(68vh,720px);min-height:340px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--paper);touch-action:none}
+.fig>canvas{position:absolute;inset:0;width:100%;height:100%}
+#tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;padding:4px 8px;border-radius:6px;white-space:nowrap;display:none}
+#v3d{position:absolute;inset:0}
+.big{font-size:clamp(40px,6vw,56px);line-height:1;font-weight:700;color:var(--acc)}
+.kv{display:grid;grid-template-columns:1fr auto;gap:2px 12px;font-size:15px}
+.kv dt{color:var(--mute)}.kv dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.legend{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mute);margin-top:6px}
+.legend i{flex:1;height:10px;border-radius:5px}
+.profile{margin-top:10px;border:1px solid var(--line);border-radius:10px;height:190px;position:relative}
+.profile svg{position:absolute;inset:0;width:100%;height:100%}
+.note{font-size:13px;color:var(--mute)}
+#drop{display:none;place-items:center;text-align:center;padding:40px;border:2px dashed var(--line);border-radius:12px;margin:20px}
+ul.ms{list-style:none;margin:0;padding:0;font-size:15px}ul.ms li{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px dotted var(--line)}
+ul.ms button{min-height:28px;padding:0 8px;font-size:13px}
+.seg{display:inline-flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;overflow:hidden}.seg button{border:0;border-radius:0}
+.btn{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:15px}
+.btn:focus-visible{outline:2px solid var(--acc)}
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1 id="title">Plan LiDAR</h1>
+    <div class="sub" id="subtitle">Chargement du relevé…</div>
+  </div>
+  <div class="bar">
+    <label class="btn" for="file" tabindex="0">Ouvrir un scan (.zip ou scan.json)</label>
+    <input id="file" type="file" accept=".zip,.json,application/json,application/zip" hidden>
+  </div>
+</header>
+<div id="drop"><div><h2>Aucun relevé chargé</h2><p class="note">Choisis le .zip exporté par l'app LidarPlan (ou son scan.json) avec le bouton en haut.</p></div></div>
+<main class="layout" id="main">
+  <section class="stage">
+    <div class="bar">
+      <span class="seg" role="group" aria-label="Vue">
+        <button data-view="plan" aria-pressed="true">Plan</button><button data-view="3d" aria-pressed="false">3D</button>
+      </span>
+      <span class="seg" role="group" aria-label="Outil">
+        <button data-mode="pan" aria-pressed="true">Déplacer</button><button data-mode="measure" aria-pressed="false">Mesurer</button><button data-mode="ref" aria-pressed="false">Poser le 0</button><button data-mode="rect" aria-pressed="false">Zone</button>
+      </span>
+      <span class="seg" role="group" aria-label="Couleur">
+        <button data-color="height" aria-pressed="true">Hauteurs</button><button data-color="thick" aria-pressed="false">Épaisseur gravier</button>
+      </span>
+    </div>
+    <div class="bar">
+      <label class="note" for="rot">Rotation</label>
+      <input id="rot" type="range" min="-180" max="180" step="0.5" value="0" style="flex:1;max-width:260px">
+      <span class="note num" id="rotv">0°</span>
+      <button id="align">Redresser</button>
+      <button id="fit">Tout voir</button>
+    </div>
+    <div class="fig" id="fig"><canvas id="plan"></canvas><div id="v3d" hidden></div><div id="tip"></div></div>
+    <div class="legend"><span id="lgLow">bas</span><i id="lgBar"></i><span id="lgHigh">haut</span></div>
+    <div class="profile" id="prof"><svg id="profsvg"></svg></div>
+    <p class="note" id="profNote">Outil « Mesurer » : deux clics sur le plan donnent la distance à plat, la différence de hauteur et la coupe du sol entre les deux points.</p>
+  </section>
+  <aside class="panel">
+    <section>
+      <h2>Gravier jusqu'au niveau cible</h2>
+      <div class="big num" id="vol">–</div>
+      <div class="note" id="volSub"></div>
+      <label class="f">Niveau cible (m / 0) <input id="target" type="number" step="0.01"></label>
+      <label class="f">Zone
+        <select id="zone"><option value="auto">Sol sous un seuil</option><option value="rect">Rectangle dessiné</option><option value="all">Tout le relevé</option></select>
+      </label>
+      <label class="f" id="thrRow">Seuil (m / 0) <input id="thr" type="number" step="0.05"></label>
+      <label class="f">Densité (t/m³) <input id="dens" type="number" step="0.05" min="0.5"></label>
+      <label class="f">Marge (%) <input id="marg" type="number" step="1" min="0"></label>
+      <dl class="kv" id="volKv"></dl>
+      <div class="bar"><button id="copy">Copier le résumé</button><span class="note" id="copied"></span></div>
+    </section>
+    <section>
+      <h2>Relevé</h2>
+      <dl class="kv" id="info"></dl>
+      <p class="note">Le 0 vaut <span id="refTxt">–</span>. Outil « Poser le 0 » : clique sur un repère (bord du trou, seuil). Hauteurs au barycentre réel des points LiDAR de chaque case.</p>
+    </section>
+    <section>
+      <h2>Mesures</h2>
+      <ul class="ms" id="ms"></ul>
+      <p class="note" id="msEmpty">Aucune mesure.</p>
+    </section>
+  </aside>
+</main>
+<script>
+{
+const $ = s => document.querySelector(s);
+const nf = (v, d = 2) => (v < 0 ? '−' : '') + Math.abs(v).toFixed(d).replace('.', ',');
+const sg = (v, d = 2) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d).replace('.', ',');
+const esc = t => String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const STOPS = [[0, .17, .25, .85], [.25, .10, .70, .95], [.5, .20, .80, .30], [.75, .98, .85, .15], [1, .90, .20, .15]];
+function cmap(t) {
+  t = Math.min(1, Math.max(0, isFinite(t) ? t : .5));
+  let a = STOPS[0], b = STOPS[4];
+  for (let n = 0; n < 4; n++) if (t >= STOPS[n][0] && t <= STOPS[n + 1][0]) { a = STOPS[n]; b = STOPS[n + 1]; break; }
+  const u = (t - a[0]) / Math.max(1e-4, b[0] - a[0]);
+  return [0, 1, 2].map(j => Math.round((a[j + 1] + (b[j + 1] - a[j + 1]) * u) * 255));
+}
+// Épaisseur : 0 → clair, profond → bleu foncé ; négatif (au-dessus du niveau) → rouge.
+function tmap(t) {
+  if (t < 0) return [214, 40, 57];
+  const u = Math.min(1, t);
+  return [Math.round(220 - 190 * u), Math.round(235 - 150 * u), Math.round(245 - 70 * u)];
+}
+$('#lgBar').style.background = 'linear-gradient(90deg,' + [0, .25, .5, .75, 1].map(t => 'rgb(' + cmap(t) + ')').join(',') + ')';
+
+let S = null;
+const st = { view: 'plan', mode: 'pan', color: 'height', theta: 0, s: 40, tx: 0, ty: 0, ref: 0, target: -1.05, zone: 'auto', thr: -0.6, rect: null, ms: [], dens: 1.6, marg: 10, pend: null };
+const cv = $('#plan'), ctx = cv.getContext('2d'), fig = $('#fig'), tip = $('#tip');
+let off = null, offDirty = true, zoneMask = null;
+
+// ---------- Chargement ----------
+function parse(obj, metaOverride) {
+  if (!obj || obj.format !== 'lidarplan-scan') throw new Error('Ce fichier n\'est pas un scan LidarPlan.');
+  const meta = Object.assign({}, obj.meta, metaOverride || {});
+  const F = obj.floor_fields, fi = n => F.indexOf(n);
+  const rows = obj.floor, N = rows.length;
+  const A = { I: new Int32Array(N), K: new Int32Array(N), X: new Float32Array(N), Z: new Float32Array(N), Y: new Float32Array(N), C: new Uint32Array(N), W: new Uint8Array(N), T: new Float32Array(N), WX: new Float32Array(N), WZ: new Float32Array(N) };
+  const ix = { i: fi('i'), k: fi('k'), x: fi('x'), z: fi('z'), y: fi('floor_y'), c: fi('count'), w: fi('wall'), t: fi('top_y'), wx: fi('wall_x'), wz: fi('wall_z') };
+  let minI = Infinity, maxI = -Infinity, minK = Infinity, maxK = -Infinity;
+  for (let n = 0; n < N; n++) {
+    const r = rows[n];
+    A.I[n] = r[ix.i]; A.K[n] = r[ix.k]; A.X[n] = r[ix.x] / 1000; A.Z[n] = r[ix.z] / 1000; A.Y[n] = r[ix.y] / 1000;
+    A.C[n] = r[ix.c]; A.W[n] = r[ix.w]; A.T[n] = r[ix.t] / 1000;
+    A.WX[n] = ix.wx >= 0 ? r[ix.wx] / 1000 : A.X[n]; A.WZ[n] = ix.wz >= 0 ? r[ix.wz] / 1000 : A.Z[n];
+    minI = Math.min(minI, A.I[n]); maxI = Math.max(maxI, A.I[n]); minK = Math.min(minK, A.K[n]); maxK = Math.max(maxK, A.K[n]);
+  }
+  const Wd = maxI - minI + 1, Hd = maxK - minK + 1;
+  const grid = new Int32Array(Wd * Hd).fill(-1);
+  for (let n = 0; n < N; n++) grid[(A.K[n] - minK) * Wd + (A.I[n] - minI)] = n;
+  // Cases douteuses : sol à plus de 15 cm de la médiane de ses voisines (typiquement juste derrière une paroi,
+  // où l'on n'a vu que le haut du mur). Écartées des volumes.
+  const D = new Uint8Array(N), nb = [];
+  for (let n = 0; n < N; n++) {
+    if (A.W[n]) continue;
+    nb.length = 0;
+    for (let dk = -1; dk <= 1; dk++) for (let di = -1; di <= 1; di++) {
+      if (!di && !dk) continue;
+      const gi = A.I[n] + di - minI, gk = A.K[n] + dk - minK;
+      if (gi < 0 || gk < 0 || gi >= Wd || gk >= Hd) continue;
+      const m = grid[gk * Wd + gi]; if (m >= 0 && !A.W[m]) nb.push(A.Y[m]);
+    }
+    if (nb.length >= 3) { nb.sort((a, b) => a - b); if (Math.abs(A.Y[n] - nb[nb.length >> 1]) > 0.15) D[n] = 1; }
+  }
+  const V = obj.voxels || [];
+  const vox = new Float32Array(V.length * 3);
+  V.forEach((v, n) => { vox[3 * n] = v[4] / 1000; vox[3 * n + 1] = v[5] / 1000; vox[3 * n + 2] = v[6] / 1000; });
+  const traj = (obj.trajectory || []).map(p => [p[1] / 1000, p[2] / 1000, p[3] / 1000]);
+  return { meta, cell: meta.grid.cellSize, N, A, D, minI, maxI, minK, maxK, Wd, Hd, grid, vox, traj };
+}
+
+function load(obj, metaOverride) {
+  S = parse(obj, metaOverride);
+  const m = S.meta;
+  $('#title').textContent = m.name || 'Relevé LiDAR';
+  const d = new Date(m.createdAt);
+  $('#subtitle').textContent = (isNaN(d) ? '' : d.toLocaleString('fr-FR', { dateStyle: 'long', timeStyle: 'short' }) + ' · ') +
+    'maille ' + Math.round(S.cell * 100) + ' cm · ' + (m.device || '') + ' · app ' + (m.appVersion || '') +
+    (m.closureDY != null && isFinite(m.closureDY) ? ' · contrôle du 0 en fin de scan : ' + (m.closureDY >= 0 ? '+' : '−') + Math.abs(Math.round(m.closureDY * 1000)) + ' mm' : '');
+  const floors = [];
+  for (let n = 0; n < S.N; n++) if (!S.A.W[n]) floors.push(S.A.Y[n]);
+  floors.sort((a, b) => a - b);
+  const pct = p => floors.length ? floors[Math.floor((floors.length - 1) * p)] : 0;
+  S.p = pct;
+  st.ref = (m.referenceY != null && isFinite(m.referenceY)) ? m.referenceY : pct(0.95);
+  st.theta = autoTheta();
+  st.ms = []; st.rect = null; st.pend = null;
+  // Point 0 pris dans l'app (départ au 0) : dessiné sur le plan.
+  st.refPt = (Array.isArray(m.referencePoint) && m.referencePoint.length === 3) ? [m.referencePoint[0], m.referencePoint[2]] : null;
+  if (pct(0.95) - pct(0.05) < 0.3) { st.zone = 'all'; st.target = 0; st.thr = -0.3; }   // sol plat (pièce) : ragréage jusqu'au 0
+  else { st.zone = 'auto'; st.target = -1.05; st.thr = Math.round(((pct(0.05) - st.ref) / 2) * 20) / 20; }
+  try { const sv = JSON.parse(localStorage.getItem('lidarplan:' + m.id) || 'null'); if (sv) Object.assign(st, sv); } catch (e) {}
+  $('#drop').style.display = 'none'; $('#main').style.display = '';
+  syncInputs(); offDirty = true; recompute(); fitView();
+  if (st.view === '3d') build3d();
+}
+
+function save() {
+  if (!S) return;
+  try { localStorage.setItem('lidarplan:' + S.meta.id, JSON.stringify({ ref: st.ref, target: st.target, thr: st.thr, theta: st.theta, ms: st.ms, dens: st.dens, marg: st.marg, zone: st.zone, rect: st.rect })); } catch (e) {}
+}
+
+async function boot() {
+  try {
+    const r = await fetch('scan.json');
+    if (!r.ok) throw new Error('absent');
+    load(await r.json());
+  } catch (e) {
+    $('#main').style.display = 'none'; $('#drop').style.display = 'grid';
+    $('#subtitle').textContent = 'Aucun relevé à côté de la page.';
+  }
+}
+
+$('label[for=file]').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#file').click(); } });
+$('#file').addEventListener('change', async ev => {
+  const f = ev.target.files[0]; if (!f) return;
+  try {
+    if (/\.zip$/i.test(f.name)) {
+      if (!window.JSZip) throw new Error('Lecteur de zip non chargé (connexion ?)');
+      const z = await JSZip.loadAsync(f);
+      const find = n => Object.values(z.files).find(e => e.name.split('/').pop() === n);
+      const sj = find('scan.json'); if (!sj) throw new Error('scan.json absent du zip');
+      const mj = find('meta.json');
+      load(JSON.parse(await sj.async('string')), mj ? JSON.parse(await mj.async('string')) : null);
+    } else load(JSON.parse(await f.text()));
+  } catch (e) { $('#subtitle').textContent = 'Lecture impossible : ' + e.message; }
+});
+
+// ---------- Géométrie de la vue ----------
+const toS = (x, z) => { const c = Math.cos(st.theta), s = Math.sin(st.theta); return [st.s * (c * x - s * z) + st.tx, st.s * (s * x + c * z) + st.ty]; };
+const toW = (X, Y) => { const c = Math.cos(st.theta), s = Math.sin(st.theta), dx = (X - st.tx) / st.s, dy = (Y - st.ty) / st.s; return [c * dx + s * dy, -s * dx + c * dy]; };
+const toUV = (x, z) => { const c = Math.cos(st.theta), s = Math.sin(st.theta); return [c * x - s * z, s * x + c * z]; };
+
+function autoTheta() {
+  // 1) Axe principal du sol : sert à mettre la grande longueur à l'horizontale de l'écran.
+  let mx = 0, mz = 0, n = 0;
+  for (let j = 0; j < S.N; j++) if (!S.A.W[j]) { mx += S.A.X[j]; mz += S.A.Z[j]; n++; }
+  if (!n) return 0; mx /= n; mz /= n;
+  let xx = 0, zz = 0, xz = 0;
+  for (let j = 0; j < S.N; j++) if (!S.A.W[j]) { const dx = S.A.X[j] - mx, dz = S.A.Z[j] - mz; xx += dx * dx; zz += dz * dz; xz += dx * dz; }
+  const phi = 0.5 * Math.atan2(2 * xz, xx - zz);
+  // 2) Murs : angle (à 90° près) où les faces des murs s'alignent le mieux = histogrammes les plus « pointus ».
+  //    Plus juste que le sol seul, dont la forme dépend de ce qui a été scanné.
+  const wx = [], wz = [];
+  for (let j = 0; j < S.N; j++) if (S.A.W[j]) { wx.push(S.A.WX[j] - mx); wz.push(S.A.WZ[j] - mz); }
+  if (wx.length < 30) return -phi;
+  const bin = 0.05, R = 40, NB = Math.ceil(2 * R / bin) + 1;
+  const hu = new Float64Array(NB), hv = new Float64Array(NB);
+  const score = a => {
+    hu.fill(0); hv.fill(0);
+    const c = Math.cos(a), s = Math.sin(a);
+    for (let j = 0; j < wx.length; j++) {
+      const u = Math.round((wx[j] * c + wz[j] * s + R) / bin), v = Math.round((-wx[j] * s + wz[j] * c + R) / bin);
+      if (u >= 0 && u < NB) hu[u]++;
+      if (v >= 0 && v < NB) hv[v]++;
+    }
+    let t = 0; for (let b = 0; b < NB; b++) t += hu[b] * hu[b] + hv[b] * hv[b];
+    return t;
+  };
+  let best = 0, bestS = -1;
+  for (let d = -45; d < 45; d += 1) { const sc = score(d * Math.PI / 180); if (sc > bestS) { bestS = sc; best = d; } }
+  let fine = best;
+  for (let d = best - 1; d <= best + 1; d += 0.05) { const sc = score(d * Math.PI / 180); if (sc > bestS) { bestS = sc; fine = d; } }
+  const a0 = fine * Math.PI / 180;
+  const gap = (a, b) => Math.abs((((a - b) % Math.PI) + 1.5 * Math.PI) % Math.PI - 0.5 * Math.PI);
+  const a = gap(a0, phi) <= gap(a0 + Math.PI / 2, phi) ? a0 : a0 + Math.PI / 2;
+  return -a;
+}
+
+function fitView() {
+  if (!S) return;
+  const r = fig.getBoundingClientRect();
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+  for (let j = 0; j < S.N; j += 3) { const [u, v] = toUV(S.A.X[j], S.A.Z[j]); u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+  st.s = Math.min((r.width - 40) / Math.max(.5, u1 - u0), (r.height - 40) / Math.max(.5, v1 - v0));
+  st.tx = r.width / 2 - st.s * (u0 + u1) / 2; st.ty = r.height / 2 - st.s * (v0 + v1) / 2;
+  draw();
+}
+
+// ---------- Zone et volumes ----------
+const rel = n => S.A.Y[n] - st.ref;
+function inRect(x, z) {
+  if (!st.rect) return false;
+  const [u, v] = toUVfixed(x, z, st.rect.theta);
+  return u >= st.rect.u0 && u <= st.rect.u1 && v >= st.rect.v0 && v <= st.rect.v1;
+}
+function toUVfixed(x, z, th) { const c = Math.cos(th), s = Math.sin(th); return [c * x - s * z, s * x + c * z]; }
+function inZone(n) {
+  if (st.zone === 'all') return true;
+  if (st.zone === 'rect') return inRect(S.A.X[n] || 0, S.A.Z[n] || 0);
+  return rel(n) < st.thr;
+}
+
+function recompute() {
+  if (!S) return;
+  const a = S.cell * S.cell, tgtAbs = st.ref + st.target;
+  zoneMask = new Uint8Array(S.N);
+  // Une case de paroi est traversée par le mur : on la compte pour moitié.
+  let n = 0, nDub = 0, fill = 0, dig = 0, nDig = 0, sumT = 0, tMin = Infinity, tMax = -Infinity, fMin = Infinity, fMax = -Infinity;
+  for (let j = 0; j < S.N; j++) {
+    if (!inZone(j)) continue;
+    if (S.D[j]) { nDub++; continue; }
+    const w = S.A.W[j] ? 0.5 : 1;
+    zoneMask[j] = 1; n += w;
+    const t = tgtAbs - S.A.Y[j];
+    if (t > 0) fill += t * a * w; else { dig -= t * a * w; nDig++; }
+    sumT += t * w; tMin = Math.min(tMin, t); tMax = Math.max(tMax, t);
+    fMin = Math.min(fMin, rel(j)); fMax = Math.max(fMax, rel(j));
+  }
+  // Cases non scannées enfermées dans la zone : estimées avec l'épaisseur moyenne de la zone.
+  const holes = countHoles();
+  const meanFill = n ? fill / (n * a) : 0;
+  const est = holes * a * meanFill;
+  const total = fill + est, withM = total * (1 + st.marg / 100);
+  $('#vol').textContent = n ? nf(withM, 2) + ' m³' : '–';
+  $('#volSub').textContent = n ? 'avec ' + st.marg + ' % de marge · ' + nf(withM * st.dens, 1) + ' t à ' + nf(st.dens, 2) + ' t/m³' : 'Aucune case dans la zone : ajuste le seuil ou dessine une zone.';
+  const kv = [
+    ['Surface de la zone', nf((n + holes) * a, 2) + ' m²'],
+    ['dont non scannée (estimée)', nf(holes * a, 2) + ' m²'],
+    ['Fond le plus bas / haut', n ? sg(fMin) + ' / ' + sg(fMax) + ' m' : '–'],
+    ['Épaisseur min / moy / max', n ? nf(tMin * 100, 0) + ' / ' + nf(sumT / n * 100, 0) + ' / ' + nf(tMax * 100, 0) + ' cm' : '–'],
+    ['Volume net à combler', nf(total, 3) + ' m³'],
+    ['dont cases non scannées', nf(est, 3) + ' m³'],
+    ['À creuser (au-dessus de la cible)', nf(dig, 3) + ' m³ · ' + nDig + ' cases'],
+    ['Cases de bord écartées (douteuses)', String(nDub)],
+  ];
+  $('#volKv').innerHTML = kv.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('');
+  S.summary = { n, nDub, holes, fill, est, total, withM, dig, nDig, fMin, fMax, tMin, tMax, tMean: n ? sumT / n : 0 };
+  const m = S.meta;
+  const info = [
+    ['Cases du plan', S.N.toLocaleString('fr-FR')],
+    ['Surface de sol scannée', nf(m.floorArea, 1) + ' m²'],
+    ['Emprise', nf(m.footprintLength) + ' × ' + nf(m.footprintWidth) + ' m'],
+    ['Sol (5–95 %) / 0', sg(S.p(.05) - st.ref) + ' à ' + sg(S.p(.95) - st.ref) + ' m'],
+    ['Points LiDAR', (m.pointCount || 0).toLocaleString('fr-FR')],
+    ['Durée du scan', Math.floor(m.durationSeconds / 60) + ' min ' + Math.round(m.durationSeconds % 60) + ' s'],
+  ];
+  $('#info').innerHTML = info.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('');
+  $('#refTxt').textContent = (S.meta.referenceY != null && Math.abs(st.ref - S.meta.referenceY) < 1e-4) ? 'le repère posé dans l\'app' : 'le niveau choisi ici (' + nf(st.ref, 3) + ' m en repère ARKit)';
+  offDirty = true; draw(); drawProfile(); renderMeasures(); save();
+}
+
+function countHoles() {
+  // Remplissage depuis le bord de la boîte englobante de la zone : ce qui reste inaccessible est un trou intérieur.
+  let i0 = Infinity, i1 = -Infinity, k0 = Infinity, k1 = -Infinity;
+  for (let j = 0; j < S.N; j++) if (zoneMask[j]) { i0 = Math.min(i0, S.A.I[j]); i1 = Math.max(i1, S.A.I[j]); k0 = Math.min(k0, S.A.K[j]); k1 = Math.max(k1, S.A.K[j]); }
+  if (!isFinite(i0)) return 0;
+  const w = i1 - i0 + 3, h = k1 - k0 + 3, occ = new Uint8Array(w * h), seen = new Uint8Array(w * h);
+  for (let j = 0; j < S.N; j++) if (zoneMask[j] || S.A.W[j]) { const p = (S.A.K[j] - k0 + 1) * w + (S.A.I[j] - i0 + 1); if (p >= 0 && p < w * h) occ[p] = 1; }
+  const q = [0]; seen[0] = 1;
+  while (q.length) {
+    const p = q.pop(), x = p % w, y = (p / w) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const np = ny * w + nx; if (!seen[np] && !occ[np]) { seen[np] = 1; q.push(np); }
+    }
+  }
+  let holes = 0;
+  for (let p = 0; p < w * h; p++) if (!occ[p] && !seen[p]) {
+    const x = p % w + i0 - 1, y = ((p / w) | 0) + k0 - 1;
+    const gx = x - S.minI, gy = y - S.minK;
+    const inGrid = gx >= 0 && gy >= 0 && gx < S.Wd && gy < S.Hd ? S.grid[gy * S.Wd + gx] : -1;
+    if (inGrid < 0) holes++;
+  }
+  return holes;
+}
+
+// ---------- Dessin du plan ----------
+function colorRange() {
+  if (st.color === 'thick') return [0, Math.max(.05, (S.summary ? S.summary.tMax : .2))];
+  return [S.p(.02) - st.ref, S.p(.98) - st.ref];
+}
+function renderOff() {
+  off = document.createElement('canvas'); off.width = S.Wd; off.height = S.Hd;
+  const o = off.getContext('2d'), img = o.createImageData(S.Wd, S.Hd), d = img.data;
+  const [lo, hi] = colorRange(), span = Math.max(1e-4, hi - lo), tgtAbs = st.ref + st.target;
+  for (let j = 0; j < S.N; j++) {
+    const p = ((S.A.K[j] - S.minK) * S.Wd + (S.A.I[j] - S.minI)) * 4;
+    let c;
+    if (S.A.W[j] && st.color === 'height') c = [35, 37, 43];
+    else if (st.color === 'thick') c = zoneMask[j] ? tmap((tgtAbs - S.A.Y[j]) / span) : [200, 204, 212];
+    else c = cmap((rel(j) - lo) / span);
+    d[p] = c[0]; d[p + 1] = c[1]; d[p + 2] = c[2]; d[p + 3] = 255;
+  }
+  o.putImageData(img, 0, 0);
+  $('#lgBar').style.background = st.color === 'thick'
+    ? 'linear-gradient(90deg,rgb(' + tmap(0) + '),rgb(' + tmap(.5) + '),rgb(' + tmap(1) + '))'
+    : 'linear-gradient(90deg,' + [0, .25, .5, .75, 1].map(t => 'rgb(' + cmap(t) + ')').join(',') + ')';
+  $('#lgLow').textContent = st.color === 'thick' ? '0 cm' : sg(lo) + ' m';
+  $('#lgHigh').textContent = st.color === 'thick' ? nf(hi * 100, 0) + ' cm (rouge = à creuser)' : sg(hi) + ' m';
+  offDirty = false;
+}
+
+function draw() {
+  if (!S || st.view !== 'plan') return;
+  const r = fig.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(r.width * dpr) || cv.height !== Math.round(r.height * dpr)) { cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); }
+  if (offDirty || !off) renderOff();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, r.width, r.height);
+  const c = Math.cos(st.theta), s = Math.sin(st.theta);
+  ctx.setTransform(dpr * st.s * c, dpr * st.s * s, -dpr * st.s * s, dpr * st.s * c, dpr * st.tx, dpr * st.ty);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(off, S.minI * S.cell, S.minK * S.cell, S.Wd * S.cell, S.Hd * S.cell);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // Quadrillage au mètre (dans le repère du plan redressé).
+  const ink = getComputedStyle(document.body).color;
+  ctx.strokeStyle = ink; ctx.globalAlpha = .16; ctx.lineWidth = 1; ctx.beginPath();
+  const u0 = Math.ceil(-st.tx / st.s), u1 = Math.floor((r.width - st.tx) / st.s), v0 = Math.ceil(-st.ty / st.s), v1 = Math.floor((r.height - st.ty) / st.s);
+  if (u1 - u0 < 400) for (let u = u0; u <= u1; u++) { const X = Math.round(st.s * u + st.tx) + .5; ctx.moveTo(X, 0); ctx.lineTo(X, r.height); }
+  if (v1 - v0 < 400) for (let v = v0; v <= v1; v++) { const Y = Math.round(st.s * v + st.ty) + .5; ctx.moveTo(0, Y); ctx.lineTo(r.width, Y); }
+  ctx.stroke(); ctx.globalAlpha = 1;
+  // Zone rectangle.
+  if (st.rect) {
+    const R = st.rect, pts = [[R.u0, R.v0], [R.u1, R.v0], [R.u1, R.v1], [R.u0, R.v1]].map(([u, v]) => {
+      const cc = Math.cos(R.theta), ss = Math.sin(R.theta); return toS(cc * u + ss * v, -ss * u + cc * v);
+    });
+    ctx.setLineDash([6, 4]); ctx.strokeStyle = '#e8590c'; ctx.lineWidth = 2; ctx.beginPath();
+    pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // Repère 0 (si posé sur un point) et mesures.
+  if (st.refPt) { const [X, Y] = toS(st.refPt[0], st.refPt[1]); ctx.fillStyle = '#e8590c'; ctx.beginPath(); ctx.arc(X, Y, 6, 0, 7); ctx.fill(); ctx.fillStyle = '#fff'; ctx.font = '600 12px Barlow'; ctx.fillText('0', X - 3, Y + 4); }
+  ctx.font = '600 14px "Barlow Condensed", Barlow'; ctx.lineWidth = 2;
+  const segs = st.ms.slice(); if (st.pend) segs.push({ a: st.pend, b: st.hover || st.pend, temp: true });
+  for (const m of segs) {
+    const A = toS(m.a[0], m.a[1]), B = toS(m.b[0], m.b[1]);
+    ctx.strokeStyle = '#e8590c'; ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke();
+    for (const P of [A, B]) { ctx.fillStyle = '#e8590c'; ctx.beginPath(); ctx.arc(P[0], P[1], 4, 0, 7); ctx.fill(); }
+    if (!m.temp || st.hover) {
+      const d = Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1]), txt = nf(d) + ' m';
+      const mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2, w = ctx.measureText(txt).width + 10;
+      ctx.fillStyle = 'rgba(20,33,61,.9)'; ctx.fillRect(mx - w / 2, my - 22, w, 20); ctx.fillStyle = '#fff'; ctx.fillText(txt, mx - w / 2 + 5, my - 7);
+    }
+  }
+  // Barre d'échelle.
+  const steps = [.1, .2, .5, 1, 2, 5, 10, 20], len = steps.find(x => x * st.s >= 80) || 20;
+  ctx.fillStyle = ink; ctx.fillRect(16, r.height - 22, len * st.s, 5);
+  ctx.font = '500 13px Barlow'; ctx.fillText(nf(len, len < 1 ? 1 : 0) + ' m', 16, r.height - 28);
+}
+
+// ---------- Interaction ----------
+function cellAt(x, z) {
+  const i = Math.floor(x / S.cell) - S.minI, k = Math.floor(z / S.cell) - S.minK;
+  if (i < 0 || k < 0 || i >= S.Wd || k >= S.Hd) return -1;
+  return S.grid[k * S.Wd + i];
+}
+function snap(x, z) {
+  // Sur une case de mur, on accroche la face réelle du mur (barycentre de ses points).
+  const n = cellAt(x, z);
+  if (n >= 0 && S.A.W[n]) return [S.A.WX[n], S.A.WZ[n], n];
+  return [x, z, n];
+}
+const ptrs = new Map(); let drag = null, pinch = null;
+fig.addEventListener('pointerdown', e => {
+  if (!S || st.view !== 'plan') return;
+  fig.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]);
+  if (ptrs.size === 2) { const [p, q] = [...ptrs.values()]; pinch = { d: Math.hypot(p[0] - q[0], p[1] - q[1]), s: st.s, tx: st.tx, ty: st.ty, cx: (p[0] + q[0]) / 2, cy: (p[1] + q[1]) / 2 }; drag = null; return; }
+  const [x, z] = toW(e.offsetX, e.offsetY);
+  if (st.mode === 'rect') { const [u, v] = toUV(x, z); drag = { rect: true, u, v }; return; }
+  drag = { X: e.offsetX, Y: e.offsetY, tx: st.tx, ty: st.ty, moved: false };
+});
+fig.addEventListener('pointermove', e => {
+  if (!S || st.view !== 'plan') return;
+  if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, [e.offsetX, e.offsetY]);
+  if (pinch && ptrs.size === 2) {
+    const [p, q] = [...ptrs.values()], d = Math.hypot(p[0] - q[0], p[1] - q[1]), k = d / pinch.d;
+    st.s = pinch.s * k; st.tx = pinch.cx - (pinch.cx - pinch.tx) * k; st.ty = pinch.cy - (pinch.cy - pinch.ty) * k; draw(); return;
+  }
+  const [x, z] = toW(e.offsetX, e.offsetY);
+  if (drag && drag.rect) {
+    const [u, v] = toUV(x, z);
+    st.rect = { theta: st.theta, u0: Math.min(u, drag.u), u1: Math.max(u, drag.u), v0: Math.min(v, drag.v), v1: Math.max(v, drag.v) }; draw(); return;
+  }
+  if (drag) {
+    const dx = e.offsetX - drag.X, dy = e.offsetY - drag.Y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+    if (drag.moved) { st.tx = drag.tx + dx; st.ty = drag.ty + dy; draw(); }
+    return;
+  }
+  const n = cellAt(x, z);
+  st.hover = st.mode === 'measure' ? snap(x, z) : null;
+  if (n >= 0) {
+    tip.style.display = 'block';
+    tip.style.left = Math.min(e.offsetX + 14, fig.clientWidth - 220) + 'px'; tip.style.top = (e.offsetY + 14) + 'px';
+    tip.textContent = 'sol ' + sg(rel(n), 3) + ' m · ' + S.A.C[n] + ' pts' + (S.A.W[n] ? ' · mur (haut ' + sg(S.A.T[n] - st.ref) + ' m)' : '') + (S.D[n] ? ' · case douteuse' : '') +
+      (st.color === 'thick' && zoneMask[n] ? ' · épaisseur ' + nf((st.ref + st.target - S.A.Y[n]) * 100, 1) + ' cm' : '');
+  } else tip.style.display = 'none';
+  if (st.pend) draw();
+});
+fig.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+function endPtr(e) {
+  ptrs.delete(e.pointerId);
+  if (pinch) { if (ptrs.size < 2) pinch = null; return; }
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (d.rect) { st.zone = 'rect'; syncInputs(); recompute(); return; }
+  if (d.moved) return;
+  const [x, z] = toW(e.offsetX, e.offsetY);
+  if (st.mode === 'ref') {
+    const n = cellAt(x, z); if (n < 0) return;
+    st.ref = S.A.Y[n]; st.refPt = [S.A.X[n], S.A.Z[n]]; recompute();
+  } else if (st.mode === 'measure') {
+    const p = snap(x, z);
+    if (!st.pend) { st.pend = p; draw(); }
+    else { st.ms.push({ a: st.pend, b: p }); st.pend = null; recompute(); }
+  }
+}
+fig.addEventListener('pointerup', endPtr);
+fig.addEventListener('pointercancel', e => { ptrs.delete(e.pointerId); drag = null; pinch = null; });
+fig.addEventListener('wheel', e => {
+  if (!S || st.view !== 'plan') return; e.preventDefault();
+  const k = Math.exp(-e.deltaY * 0.0015), X = e.offsetX, Y = e.offsetY;
+  st.s *= k; st.tx = X - (X - st.tx) * k; st.ty = Y - (Y - st.ty) * k; draw();
+}, { passive: false });
+
+// ---------- Coupe et mesures ----------
+function drawProfile() {
+  const svg = $('#profsvg'), W = svg.clientWidth, H = svg.clientHeight;
+  const m = st.ms[st.ms.length - 1];
+  if (!m || !W) { svg.innerHTML = W ? '<text x="50%" y="50%" text-anchor="middle" font-size="14" fill="currentColor" fill-opacity=".55">Coupe du sol : trace une mesure avec l\'outil « Mesurer »</text>' : ''; return; }
+  const L = Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1]); if (L < 1e-3) { svg.innerHTML = ''; return; }
+  const pts = [], step = S.cell / 2;
+  for (let t = 0; t <= L; t += step) {
+    const x = m.a[0] + (m.b[0] - m.a[0]) * t / L, z = m.a[1] + (m.b[1] - m.a[1]) * t / L, n = cellAt(x, z);
+    pts.push([t, n >= 0 ? rel(n) : null]);
+  }
+  const ys = pts.filter(p => p[1] != null).map(p => p[1]).concat([st.target, 0]);
+  const y0 = Math.min(...ys) - .05, y1 = Math.max(...ys) + .05, pl = 52, pr = 12, pt = 14, pb = 26;
+  const X = t => pl + (W - pl - pr) * t / L, Y = v => pt + (H - pt - pb) * (y1 - v) / (y1 - y0);
+  let path = '', on = false;
+  for (const [t, v] of pts) { if (v == null) { on = false; continue; } path += (on ? 'L' : 'M') + X(t).toFixed(1) + ' ' + Y(v).toFixed(1); on = true; }
+  const ticks = []; const tStep = [.05, .1, .2, .25, .5, 1].find(s => (y1 - y0) / s <= 6) || 1;
+  for (let v = Math.ceil(y0 / tStep) * tStep; v <= y1; v += tStep) ticks.push(v);
+  svg.innerHTML =
+    ticks.map(v => '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="currentColor" stroke-opacity=".12"/><text x="' + (pl - 6) + '" y="' + (Y(v) + 4) + '" font-size="12" text-anchor="end" fill="currentColor" fill-opacity=".7">' + esc(sg(v)) + '</text>').join('') +
+    '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + Y(st.target) + '" y2="' + Y(st.target) + '" stroke="#e8590c" stroke-dasharray="5 4"/>' +
+    '<text x="' + (W - pr) + '" y="' + (Y(st.target) - 5) + '" font-size="12" text-anchor="end" fill="#e8590c">niveau cible ' + esc(sg(st.target)) + ' m</text>' +
+    '<path d="' + path + '" fill="none" stroke="currentColor" stroke-width="2"/>' +
+    '<text x="' + pl + '" y="' + (H - 6) + '" font-size="12" fill="currentColor" fill-opacity=".7">A</text><text x="' + (W - pr) + '" y="' + (H - 6) + '" font-size="12" text-anchor="end" fill="currentColor" fill-opacity=".7">B · ' + esc(nf(L)) + ' m</text>';
+}
+function renderMeasures() {
+  $('#msEmpty').style.display = st.ms.length ? 'none' : '';
+  $('#ms').innerHTML = st.ms.map((m, i) => {
+    const d = Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1]);
+    const ya = m.a[2] >= 0 ? S.A.Y[m.a[2]] : null, yb = m.b[2] >= 0 ? S.A.Y[m.b[2]] : null;
+    const dh = ya != null && yb != null ? ' · Δh ' + sg(yb - ya) + ' m' : '';
+    return '<li><span>' + (i + 1) + '. ' + esc(nf(d) + ' m' + dh) + '</span><button data-del="' + i + '">Effacer</button></li>';
+  }).join('');
+}
+$('#ms').addEventListener('click', e => { const i = e.target.dataset.del; if (i != null) { st.ms.splice(+i, 1); recompute(); } });
+
+// ---------- Commandes ----------
+function syncInputs() {
+  $('#target').value = st.target.toFixed(2); $('#thr').value = st.thr.toFixed(2); $('#dens').value = st.dens; $('#marg').value = st.marg; $('#zone').value = st.zone;
+  $('#thrRow').style.display = st.zone === 'auto' ? '' : 'none';
+  $('#rot').value = (st.theta * 180 / Math.PI).toFixed(1); $('#rotv').textContent = nf(st.theta * 180 / Math.PI, 1) + '°';
+}
+const num = (id, key, f = parseFloat) => $(id).addEventListener('input', e => { const v = f(String(e.target.value).replace(',', '.')); if (isFinite(v)) { st[key] = v; recompute(); } });
+num('#target', 'target'); num('#thr', 'thr'); num('#dens', 'dens'); num('#marg', 'marg');
+$('#zone').addEventListener('change', e => { st.zone = e.target.value; syncInputs(); recompute(); });
+$('#rot').addEventListener('input', e => {
+  const r = fig.getBoundingClientRect(), cx = r.width / 2, cy = r.height / 2, [wx, wz] = toW(cx, cy);
+  st.theta = +e.target.value * Math.PI / 180; $('#rotv').textContent = nf(+e.target.value, 1) + '°';
+  const [X, Y] = toS(wx, wz); st.tx += cx - X; st.ty += cy - Y; draw(); save();
+});
+$('#align').addEventListener('click', () => { st.theta = autoTheta(); syncInputs(); fitView(); save(); });
+$('#fit').addEventListener('click', fitView);
+document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => {
+  st.mode = b.dataset.mode; st.pend = null;
+  document.querySelectorAll('[data-mode]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  fig.style.cursor = st.mode === 'pan' ? 'grab' : 'crosshair'; draw();
+}));
+document.querySelectorAll('[data-color]').forEach(b => b.addEventListener('click', () => {
+  st.color = b.dataset.color; document.querySelectorAll('[data-color]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  offDirty = true; draw();
+}));
+document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => {
+  st.view = b.dataset.view; document.querySelectorAll('[data-view]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  $('#v3d').hidden = st.view !== '3d'; cv.style.visibility = st.view === 'plan' ? 'visible' : 'hidden';
+  if (st.view === '3d') build3d(); else draw();
+}));
+$('#copy').addEventListener('click', async () => {
+  if (!S || !S.summary) return; const s = S.summary;
+  const txt = [S.meta.name + ' — gravier jusqu\'à ' + sg(st.target) + ' m sous le 0',
+    'Zone : ' + nf((s.n + s.holes) * S.cell * S.cell, 2) + ' m² (dont ' + nf(s.holes * S.cell * S.cell, 2) + ' m² non scannés, estimés)',
+    'Fond : ' + sg(s.fMin) + ' à ' + sg(s.fMax) + ' m ; épaisseur ' + nf(s.tMin * 100, 0) + ' à ' + nf(s.tMax * 100, 0) + ' cm (moy. ' + nf(s.tMean * 100, 0) + ')',
+    'Volume net : ' + nf(s.total, 2) + ' m³ ; avec ' + st.marg + ' % : ' + nf(s.withM, 2) + ' m³ ≈ ' + nf(s.withM * st.dens, 1) + ' t',
+    'À creuser : ' + nf(s.dig, 3) + ' m³ (' + s.nDig + ' cases)', 'Maille ' + Math.round(S.cell * 100) + ' cm · relevé LiDAR iPhone (LidarPlan)'].join('\n');
+  try { await navigator.clipboard.writeText(txt); $('#copied').textContent = 'Copié.'; } catch (e) { $('#copied').textContent = 'Copie refusée par le navigateur.'; }
+});
+
+// ---------- 3D ----------
+let three = null;
+function loadScript(src) { return new Promise((ok, ko) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => ko(new Error(src)); document.head.appendChild(s); }); }
+async function build3d() {
+  const host = $('#v3d');
+  if (!S) return;
+  try {
+    if (!window.THREE) await loadScript('https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js');
+    if (!THREE.OrbitControls) await loadScript('https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js');
+  } catch (e) { host.textContent = 'Vue 3D indisponible (bibliothèque non chargée).'; return; }
+  if (three && three.id === S.meta.id + st.ref) { three.resize(); return; }
+  if (three) three.dispose();
+  host.innerHTML = '';
+  const r = host.getBoundingClientRect();
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1); renderer.setSize(r.width, r.height); host.appendChild(renderer.domElement);
+  const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(50, r.width / r.height, 0.05, 500);
+  const n = S.vox.length / 3, pos = new Float32Array(n * 3), col = new Float32Array(n * 3);
+  const lo = S.p(.02), hi = Math.max(S.p(.98), lo + .3);
+  let cx = 0, cy = 0, cz = 0;
+  for (let j = 0; j < n; j++) {
+    pos[3 * j] = S.vox[3 * j]; pos[3 * j + 1] = S.vox[3 * j + 1] - st.ref; pos[3 * j + 2] = S.vox[3 * j + 2];
+    const c = cmap((S.vox[3 * j + 1] - lo) / (hi - lo)); col[3 * j] = c[0] / 255; col[3 * j + 1] = c[1] / 255; col[3 * j + 2] = c[2] / 255;
+    cx += pos[3 * j]; cy += pos[3 * j + 1]; cz += pos[3 * j + 2];
+  }
+  cx /= n || 1; cy /= n || 1; cz /= n || 1;
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ size: S.cell * 0.6, vertexColors: true })));
+  if (S.traj.length > 1) {
+    const tg = new THREE.BufferGeometry().setFromPoints(S.traj.map(p => new THREE.Vector3(p[0], p[1] - st.ref, p[2])));
+    scene.add(new THREE.Line(tg, new THREE.LineBasicMaterial({ color: 0xe8590c })));
+  }
+  const ext = Math.max(S.Wd, S.Hd) * S.cell;
+  cam.position.set(cx + ext * .6, cy + ext * .7, cz + ext * .8);
+  const ctl = new THREE.OrbitControls(cam, renderer.domElement); ctl.target.set(cx, cy, cz); ctl.update();
+  let alive = true;
+  const loop = () => { if (!alive) return; requestAnimationFrame(loop); if (st.view === '3d') renderer.render(scene, cam); };
+  loop();
+  three = { id: S.meta.id + st.ref, resize() { const b = host.getBoundingClientRect(); if (!b.width) return; renderer.setSize(b.width, b.height); cam.aspect = b.width / b.height; cam.updateProjectionMatrix(); }, dispose() { alive = false; renderer.dispose(); g.dispose(); } };
+}
+
+const ro = new ResizeObserver(() => { draw(); drawProfile(); if (three) three.resize(); });
+ro.observe(fig);
+boot();
+}
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" async></script>
+</body>
+</html>

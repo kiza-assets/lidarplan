@@ -1,0 +1,18 @@
+# macOS / Xcode
+.DS_Store
+xcuserdata/
+*.xcuserstate
+project.xcworkspace/
+DerivedData/
+build/
+
+# Signature locale (identifiant d'équipe Apple personnel)
+ios/Config/Local.xcconfig
+
+# Python
+__pycache__/
+*.pyc
+
+# Scans personnels
+scans/
+lidarplan-scans/
