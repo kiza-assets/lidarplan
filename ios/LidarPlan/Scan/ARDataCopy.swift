@@ -44,6 +44,23 @@ extension DepthFrame {
     }
 }
 
+extension DepthFrame {
+    /// Pourquoi une ARFrame n'a pas de profondeur exploitable (pour le diagnostic).
+    static func status(of frame: ARFrame) -> String {
+        guard let sceneDepth = frame.sceneDepth else { return "profondeur absente" }
+        guard let conf = sceneDepth.confidenceMap else { return "confiance absente" }
+        let d = sceneDepth.depthMap
+        return "prof \(CVPixelBufferGetWidth(d))×\(CVPixelBufferGetHeight(d)) \(fourCC(CVPixelBufferGetPixelFormatType(d)))"
+            + ", conf \(CVPixelBufferGetWidth(conf))×\(CVPixelBufferGetHeight(conf)) \(fourCC(CVPixelBufferGetPixelFormatType(conf)))"
+    }
+
+    private static func fourCC(_ v: OSType) -> String {
+        let bytes = [24, 16, 8, 0].map { UInt8((v >> $0) & 0xFF) }
+        guard bytes.allSatisfy({ (32...126).contains($0) }) else { return "\(v)" }
+        return "'" + String(decoding: bytes, as: UTF8.self) + "'"
+    }
+}
+
 extension MeshExport {
     /// Met à plat (repère monde) le maillage de reconstruction ARKit. À appeler sur la file principale.
     init(anchors: [ARMeshAnchor]) {

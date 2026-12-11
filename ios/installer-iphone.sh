@@ -2,7 +2,7 @@
 # Installe LidarPlan sur l'iPhone branché au Mac.
 # Avant : iPhone branché au câble, déverrouillé, « Faire confiance à cet ordinateur »,
 #         Réglages › Confidentialité et sécurité › Mode développeur activé.
-# Lancer depuis le Terminal du Mac :  bash ~/LidarPlan/installer-iphone.sh
+# Lancer depuis le Terminal du Mac, à la racine du dépôt :  bash ios/installer-iphone.sh
 # (pas par SSH la première fois : la création du certificat a besoin du trousseau de la session ouverte)
 set -uo pipefail
 cd "$(dirname "$0")"

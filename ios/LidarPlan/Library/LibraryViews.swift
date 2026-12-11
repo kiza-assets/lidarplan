@@ -48,6 +48,7 @@ struct ScanListView: View {
                 guard activeScan == nil else { return }
                 showNewScan = false
                 // Laisse la feuille se fermer avant d'ouvrir la caméra plein écran.
+                Diag.shared.log("Démarrer touché : ouverture de l'écran de scan dans 0,35 s")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { activeScan = IdentifiedSettings(settings: settings) }
             }
         }

@@ -1,4 +1,6 @@
 import ARKit
+import AVFoundation
+import Combine
 import RealityKit
 import SwiftUI
 import simd
@@ -128,6 +130,28 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
     /// Intégration à 20 images/s au plus (le LiDAR en fournit 60).
     private let integrationInterval: TimeInterval = 1.0 / 20
 
+    // MARK: Diagnostic (écran + Documents/diagnostic.txt)
+    /// Ligne d'état technique affichée pendant le scan : images reçues, profondeur, suivi, intégrations.
+    @Published private(set) var diagLine = "Diag : démarrage de la caméra…"
+    private var config: ARWorldTrackingConfiguration?
+    private var runDate: Date?
+    private var reran = false
+    private var frameCount = 0
+    private var windowFrames = 0
+    private var windowDepthMissing = 0
+    private var windowAimMissing = 0
+    private var integrationsDone = 0
+    private var lastFrameDate: Date?
+    private var lastDiagDate = Date()
+    private var lastTickDate: Date?
+    private var maxTickLag: TimeInterval = 0
+    private var trackingLabel = "aucune image"
+    private var depthText = "?"
+    private var lastRefreshCost: TimeInterval = 0
+    private var stopped = false
+    private var renderUpdates = 0
+    private var renderSubscription: Cancellable?
+
     init(settings: ScanSettings) {
         self.settings = settings
         self.grid = VoxelGrid(params: GridParams(cellSize: settings.cellSize, layerHeight: 0.02))
@@ -164,18 +188,88 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             config.sceneReconstruction = .mesh
         }
+        Diag.shared.log("SCAN ouverture : maille \(Int((settings.cellSize * 100).rounded())) cm, confiance ≥ \(settings.minConfidence), "
+            + "portée \(settings.maxRange) m, départ au 0 \(settings.startAtZero) · \(DeviceInfo.model), iOS \(UIDevice.current.systemVersion), "
+            + "app \(DeviceInfo.appVersion) · caméra autorisée \(AVCaptureDevice.authorizationStatus(for: .video).rawValue) (3 = oui) · "
+            + "sceneDepth \(ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)), maillage \(config.sceneReconstruction.rawValue), "
+            + "format vidéo \(config.videoFormat.imageResolution.width)×\(config.videoFormat.imageResolution.height) à \(config.videoFormat.framesPerSecond) i/s")
+        self.config = config
+        runDate = Date()
+        // Battement du rendu RealityKit : sépare « pas d'image ARKit » de « images reçues mais affichage figé ».
+        renderSubscription = view.scene.subscribe(to: SceneEvents.Update.self) { [weak self] _ in
+            MainActor.assumeIsolated { self?.renderUpdates += 1 }
+        }
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        Diag.shared.log("session.run envoyé (vue dans une fenêtre : \(view.window != nil))")
 
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+            MainActor.assumeIsolated {
+                self?.diagTick()
+                self?.refresh()
+            }
         }
     }
 
     func stop() {
+        Diag.shared.log("SCAN arrêt : \(frameCount) images reçues, \(integrationsDone) intégrées, \(stats.columnCount) colonnes")
+        stopped = true
         refreshTimer?.invalidate()
         refreshTimer = nil
         arView?.session.pause()
+    }
+
+    /// L'écran réapparaît après un arrêt (transition SwiftUI) : on relance la caméra au lieu de rester figé.
+    func resumeIfStopped() {
+        guard stopped, !sessionEnded, let config, let view = arView else { return }
+        stopped = false
+        Diag.shared.log("écran réapparu après arrêt : relance de la session")
+        view.session.run(config)
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.diagTick()
+                self?.refresh()
+            }
+        }
+    }
+
+    /// Toutes les 0,25 s (file principale) : retard de la file principale, chien de garde caméra, ligne de diagnostic.
+    private func diagTick() {
+        let now = Date()
+        if let last = lastTickDate { maxTickLag = max(maxTickLag, now.timeIntervalSince(last) - 0.25) }
+        lastTickDate = now
+
+        // Aucune image ARKit 4 s après le lancement : on relance la session une fois.
+        if frameCount == 0, !reran, let run = runDate, now.timeIntervalSince(run) > 4, let config, let view = arView {
+            reran = true
+            Diag.shared.log("ALERTE aucune image ARKit après 4 s (vue dans une fenêtre : \(view.window != nil)) : relance de la session")
+            view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        }
+
+        let span = now.timeIntervalSince(lastDiagDate)
+        guard span >= 2 else { return }
+        let fps = Double(windowFrames) / span
+        let line: String
+        if frameCount == 0 {
+            let waited = runDate.map { Int(now.timeIntervalSince($0)) } ?? 0
+            line = "Diag : aucune image de la caméra depuis \(waited) s"
+            if waited >= 8 { trackingMessage = "La caméra ne démarre pas : ferme le scan et rouvre-le" }
+        } else if let lf = lastFrameDate, now.timeIntervalSince(lf) > 1.5 {
+            line = "Diag : plus d'image depuis \(Int(now.timeIntervalSince(lf))) s (\(trackingLabel))"
+        } else {
+            let depth = windowDepthMissing == 0 ? "prof OK" : "prof manquante \(windowDepthMissing)× (\(depthText))"
+            line = "Diag \(Int(fps.rounded())) i/s · rendu \(Int((Double(renderUpdates) / span).rounded())) · \(depth) · \(trackingLabel) · intégr \(integrationsDone)"
+                + " · file \(Int((maxTickLag * 1000).rounded())) ms · carte \(Int((lastRefreshCost * 1000).rounded())) ms"
+        }
+        if line != diagLine { diagLine = line }
+        Diag.shared.log(line + " · rendu \(renderUpdates) en \(Int(span.rounded())) s · visée manquante \(windowAimMissing) · 0 \(awaitingZero ? "en attente" : "pris/ignoré") · enreg \(isRecording)")
+        windowFrames = 0
+        renderUpdates = 0
+        windowDepthMissing = 0
+        windowAimMissing = 0
+        maxTickLag = 0
+        lastDiagDate = now
     }
 
     func toggleRecording() {
@@ -270,12 +364,14 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
 
     nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
         MainActor.assumeIsolated {
+            Diag.shared.log("ERREUR ARKit : \(error)")
             self.errorMessage = "Erreur ARKit : \(error.localizedDescription)"
         }
     }
 
     nonisolated func sessionWasInterrupted(_ session: ARSession) {
         MainActor.assumeIsolated {
+            Diag.shared.log("session interrompue")
             self.trackingNormal = false
             self.trackingMessage = "Session interrompue : reste dans l'app pendant le scan"
         }
@@ -283,6 +379,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
 
     nonisolated func sessionInterruptionEnded(_ session: ARSession) {
         MainActor.assumeIsolated {
+            Diag.shared.log("fin d'interruption")
             self.gate.reset()
             self.trackingMessage = "Reprise : reviens vers une zone déjà scannée"
         }
@@ -294,6 +391,14 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         let cam = frame.camera
         let t = cam.transform
         let ts = frame.timestamp
+        frameCount += 1
+        windowFrames += 1
+        lastFrameDate = Date()
+        if frameCount == 1 {
+            let wait = runDate.map { String(format: "%.1f", Date().timeIntervalSince($0)) } ?? "?"
+            Diag.shared.log("1re image ARKit après \(wait) s : image \(Int(cam.imageResolution.width))×\(Int(cam.imageResolution.height)), "
+                + "\(DepthFrame.status(of: frame)), suivi \(cam.trackingState)")
+        }
         updateTracking(cam.trackingState)
 
         // Temps d'enregistrement effectif.
@@ -323,10 +428,15 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
             if dp < 0.01 && cosA > 0.99985 { wantIntegration = false }
         }
         guard wantAim || wantZero || wantIntegration else { return }
-        guard let depthFrame = DepthFrame(frame: frame) else { return }
+        guard let depthFrame = DepthFrame(frame: frame) else {
+            windowDepthMissing += 1
+            if windowDepthMissing == 1 { depthText = DepthFrame.status(of: frame) }
+            return
+        }
 
         if wantAim || wantZero {
             let p = DepthIntegrator.centerPoint(depthFrame)
+            if p == nil { windowAimMissing += 1 }
             if wantAim {
                 lastAimTime = ts
                 aimPoint = p
@@ -352,7 +462,10 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         let settings = self.integration
         queue.async { [weak self] in
             DepthIntegrator.integrate(depthFrame, into: grid, settings: settings)
-            DispatchQueue.main.async { self?.integrating = false }
+            DispatchQueue.main.async {
+                self?.integrating = false
+                self?.integrationsDone += 1
+            }
         }
     }
 
@@ -375,6 +488,11 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         }
         // Retour au suivi normal (après relocalisation) : on ne juge pas la vitesse sur le saut de pose.
         if normal && !trackingNormal { gate.reset() }
+        let label = normal ? "suivi normal" : (message ?? "suivi ?")
+        if label != trackingLabel {
+            Diag.shared.log("suivi : \(label)")
+            trackingLabel = label
+        }
         trackingNormal = normal
         if message != trackingMessage { trackingMessage = message }
     }
@@ -409,6 +527,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.snapshotPending = false
+                self.lastRefreshCost = cost
                 // Au plus ~25 % du temps de la file d'intégration consacré au rafraîchissement.
                 self.refreshInterval = min(4, max(0.5, cost * 4))
                 self.stats = stats

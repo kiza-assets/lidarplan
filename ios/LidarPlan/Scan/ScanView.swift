@@ -67,7 +67,11 @@ struct ScanView: View {
             }
         }
         .statusBarHidden()
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onAppear {
+            Diag.shared.log("écran de scan affiché")
+            session.resumeIfStopped()
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             session.stop()
@@ -106,6 +110,7 @@ struct ScanView: View {
                 }
                 Text(statsLine).font(.caption.monospacedDigit())
                 Text(heightLine).font(.caption.monospacedDigit())
+                Text(session.diagLine).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
