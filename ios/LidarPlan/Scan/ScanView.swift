@@ -44,7 +44,7 @@ struct ScanView: View {
             ARViewContainer(session: session)
                 .ignoresSafeArea()
 
-            Crosshair(highlight: session.awaitingZero)
+            Crosshair(highlight: session.awaitingZero || session.stakeTarget != nil)
 
             VStack(spacing: 8) {
                 topBar
@@ -52,6 +52,8 @@ struct ScanView: View {
                 Spacer()
                 if session.awaitingZero {
                     zeroPanel
+                } else if session.stakeTarget != nil {
+                    stakePanel
                 } else {
                     bottomBar
                 }
@@ -117,6 +119,10 @@ struct ScanView: View {
                 }
                 Text(statsLine).font(.caption.monospacedDigit())
                 Text(heightLine).font(.caption.monospacedDigit())
+                if let line = stakesLine {
+                    Text(line).font(.caption.monospacedDigit())
+                        .foregroundStyle(stakeDriftTooLarge ? Color.orange : Color.primary)
+                }
                 Text(session.diagLine).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
@@ -157,6 +163,25 @@ struct ScanView: View {
             return "Sol de \(frSigned(s.floorLow - ref)) à \(frSigned(s.floorHigh - ref)) m (écart \(spread) cm)"
         }
         return "Écart de hauteur du sol : \(spread) cm (5–95 %)"
+    }
+
+    /// « Piquets (cm / 0) : A +0,2 · B −1,4 (revu 12 mm) » : hauteur lue de chaque tête par rapport au 0.
+    /// Les têtes étant coupées au niveau du 0, un écart = dérive du suivi (ou tête mal réglée).
+    private var stakesLine: String? {
+        let sums = Stakes.summary(session.stakes)
+        guard !sums.isEmpty else { return nil }
+        let ref = session.referenceY
+        let parts = sums.map { s -> String in
+            var t = s.name
+            if let ref { t += " " + frSigned((s.last.y - ref) * 100, 1) }
+            if s.count > 1 { t += " (revu \(Int((s.drift * 1000).rounded())) mm)" }
+            return t
+        }
+        return "Piquets" + (ref != nil ? " (cm / 0)" : "") + " : " + parts.joined(separator: " · ")
+    }
+
+    private var stakeDriftTooLarge: Bool {
+        Stakes.summary(session.stakes).contains { $0.count > 1 && $0.drift > 0.01 }
     }
 
     // MARK: - Visée (comme un niveau laser)
@@ -221,6 +246,34 @@ struct ScanView: View {
         .environment(\.colorScheme, .dark)
     }
 
+    // MARK: - Visée d'un piquet (le scan continue)
+
+    private var stakePanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Piquet \(session.stakeTarget ?? "")").font(.headline)
+            Text("Tiens l'iPhone à 30–60 cm au-dessus de la tête du piquet, la croix au centre de la tête, et ne bouge plus : la visée se prend toute seule en une seconde.")
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+            ProgressView(value: Double(min(1, session.stakeProgress)))
+                .tint(.yellow)
+            Text(session.stakeHint).font(.subheadline.bold().monospacedDigit())
+            HStack(spacing: 10) {
+                Button("Prendre maintenant") { session.captureStakeNow() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.yellow)
+                    .foregroundStyle(.black)
+                    .disabled(session.aimPoint == nil)
+                Button("Annuler") { session.cancelStake() }
+                    .buttonStyle(.bordered)
+            }
+            .font(.subheadline.bold())
+        }
+        .padding(14)
+        .foregroundStyle(.white)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .environment(\.colorScheme, .dark)
+    }
+
     // MARK: - Bas : carte + commandes
 
     private var bottomBar: some View {
@@ -242,6 +295,23 @@ struct ScanView: View {
                 } label: {
                     Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 56, height: 56)
                 }
+                .background(.ultraThinMaterial, in: Circle())
+
+                Menu {
+                    Button("Nouveau piquet (\(Stakes.nextName(session.stakes)))") { session.startStake() }
+                    ForEach(Stakes.names(session.stakes), id: \.self) { n in
+                        Button("Revoir le piquet \(n)") { session.startStake(n) }
+                    }
+                } label: {
+                    VStack(spacing: 0) {
+                        Image(systemName: "flag.fill").font(.title3)
+                        Text("Piquet").font(.caption2.bold())
+                    }
+                    .frame(width: 56, height: 56)
+                } primaryAction: {
+                    session.startStake()
+                }
+                .disabled(session.sessionEnded)
                 .background(.ultraThinMaterial, in: Circle())
 
                 Button { session.setReferenceAtAim() } label: {

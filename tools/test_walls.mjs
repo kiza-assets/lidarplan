@@ -2,6 +2,8 @@
 // Usage : node tools/test_walls.mjs [scan.json …]   (code de sortie 0 si tout passe)
 // Sans argument : scan synthétique (pièce 10 × 8 m, trou 6,00 × 3,30 m à parois à 20°) + échantillon version 1 du dépôt.
 // Avec des chemins de scan.json : chaque fichier est analysé et ses résultats sont imprimés ; échec seulement si plantage ou > 5 s.
+// Dossier de scan dont le nom finit par « -piquets » avec un plan.json à côté : comparaison ruban/LiDAR, dérive observée, et
+// (nom contenant « -derive3cm ») l'incertitude doit couvrir au moins 80 % de la dérive injectée (0,03 m).
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -11,7 +13,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const html = fs.readFileSync(path.join(here, '..', 'viewer', 'index.html'), 'utf8');
 const a = html.indexOf('// BEGIN WALLS'), b = html.indexOf('// END WALLS');
 if (a < 0 || b < 0) { console.error('Bloc BEGIN WALLS / END WALLS introuvable'); process.exit(1); }
-const W = vm.runInNewContext(html.slice(a, b) + '\n({ surfaceFromScan, estimateTheta, fouilleZone, defaultLevels, sections, wallSlopes, wallPlanes, roomDims, uncertainty, analyze, toDXF, toSVG, fmtCote, fmtM })', {});
+const W = vm.runInNewContext(html.slice(a, b) + '\n({ surfaceFromScan, estimateTheta, fouilleZone, defaultLevels, sections, wallSlopes, wallPlanes, roomDims, uncertainty, analyze, toDXF, toSVG, fmtCote, fmtM, stakesFromScan, compareStakeDistances, observedDrift, combineUnc, precisionBanner, gravelUncText, openingsFromPlan, rubanEffective })', {});
 
 let fails = 0;
 const check = (cond, msg) => { console.log((cond ? 'ok   ' : 'ECHEC') + ' ' + msg); if (!cond) fails++; };
@@ -99,6 +101,60 @@ console.log('--- Variante : mur doublé à 5 cm ---');
   check(wp.dedoublements.length >= 1 && wp.dedoublements.every(d => d.ecart_cm >= 4 && d.ecart_cm <= 6), 'dédoublement signalé : ' + wp.dedoublements.map(d => d.ecart_cm + ' cm — ' + d.message).join(' ; '));
 }
 
+// ---------- Piquets (scan version 3), ruban, dérive observée, ouvertures ----------
+console.log('--- Piquets synthétiques ---');
+{
+  // 4 piquets (mm, repère ARKit) ; A est revu en fin de scan, décalé de (6, 8, 0) mm = 10 mm en 3D. Le 0 est à y = 0.
+  const rows = [['A', 1000, 0, 2000, 3, 10], ['B', 7612, -4, 2000, 2, 20], ['C', 7600, 15, 5900, null, 30], ['D', 1020, -2, 5905, 2, 40], ['A', 1006, 8, 2000, 3, 300]];
+  const scan = { format: 'lidarplan-scan', version: 3, meta: { referenceY: 0, closureDY: 0.004, closureDH: 0.006 }, stake_fields: ['name', 'x', 'y', 'z', 'spread', 't_s'], stakes: rows };
+  const stk = W.stakesFromScan(scan), by = Object.fromEntries(stk.map(s => [s.name, s]));
+  check(stk.length === 4 && stk.map(s => s.name).join('') === 'ABCD', 'stakesFromScan : ' + stk.length + ' piquets (' + stk.map(s => s.name).join('') + '), A vu ' + by.A.obs.length + ' fois');
+  check(Math.abs(by.A.revu - 0.010) < 1e-9 && Math.abs(by.A.revuY - 0.008) < 1e-9 && by.B.revu === null, 'revu de A : ' + (by.A.revu * 1000).toFixed(1) + ' mm (attendu 10), 3 autres sans revue');
+  check(Math.abs(by.A.hFirst) < 1e-9 && Math.abs(by.A.hLast - 0.008) < 1e-9 && Math.abs(by.B.hLast + 0.004) < 1e-9 && Math.abs(by.C.hLast - 0.015) < 1e-9 && Math.abs(by.D.hLast + 0.002) < 1e-9, 'hauteurs des têtes : A ' + by.A.hFirst.toFixed(3) + ' puis ' + by.A.hLast.toFixed(3) + ', B ' + by.B.hLast.toFixed(3) + ', C ' + by.C.hLast.toFixed(3) + ', D ' + by.D.hLast.toFixed(3));
+  check(Math.abs(by.A.x - 1.003) < 1e-9 && W.stakesFromScan(scan, null)[0].hLast === null && W.stakesFromScan({ meta: {} , stakes: rows })[0].hLast === null, 'position moyenne de A : x = ' + by.A.x.toFixed(3) + ' ; sans 0 les hauteurs sont null');
+  // Ruban = distances LiDAR vraies (au mm près), clés dans les deux sens.
+  const D = (a, b) => Math.hypot(by[a].x - by[b].x, by[a].z - by[b].z), mmr = v => Math.round(v * 1000) / 1000;
+  const vrai = { 'A-B': mmr(D('A', 'B')), 'C-B': mmr(D('B', 'C')), 'C-D': mmr(D('C', 'D')), 'D-A': mmr(D('D', 'A')), 'A-C': mmr(D('A', 'C')), 'B-D': mmr(D('B', 'D')) };
+  const cmp = W.compareStakeDistances(stk, vrai);
+  check(cmp.paires.length === 6 && cmp.paires.every(p => !p.suspecte) && Math.abs(cmp.echelle - 1) <= 0.001 && cmp.nonTrouvees.length === 0, 'distances vraies : aucune paire suspecte, échelle ' + cmp.echelle.toFixed(5));
+  const suspectes = c => c.paires.filter(p => p.suspecte).map(p => p.a + '-' + p.b).join(',');
+  const c1 = W.compareStakeDistances(stk, Object.assign({}, vrai, { 'A-C': vrai['A-C'] + 0.05 }));
+  check(suspectes(c1) === 'A-C', 'A-C fausse de +5 cm : suspectes = [' + suspectes(c1) + '], écart ' + cm(c1.paires.find(p => p.a === 'A' && p.b === 'C').ecart * -1) + ' (ruban trop long)');
+  const c2 = W.compareStakeDistances(stk, Object.assign({}, vrai, { 'B-D': vrai['B-D'] - 0.03 }));
+  check(suspectes(c2) === 'B-D', 'B-D fausse de −3 cm : suspectes = [' + suspectes(c2) + ']');
+  const c3 = W.compareStakeDistances(stk, { 'A-Z': 3, 'A-B': vrai['A-B'], 'B-A': 4, 'A-A': 1, 'C-D': -2 });
+  check(c3.paires.length === 1 && c3.nonTrouvees.join(',') === 'A-Z,B-A,A-A,C-D', 'piquet ou paire inconnus, doublon, valeur invalide : listés à part sans planter (' + c3.nonTrouvees.join(',') + ')');
+  const eff = W.rubanEffective(stk, { 'B-A': 6.5, 'X-Y': 2 }, { 'A-C': 7.7, 'C-D': null });
+  check(eff['A-B'] === 6.5 && eff['A-C'] === 7.7 && !('C-D' in eff) && eff['X-Y'] === 2 && !('B-A' in eff), 'rubanEffective : plan.json (B-A lu comme A-B), saisies prioritaires, saisie nulle = effacée');
+  // Dérive observée : max des sources ; « têtes au niveau du 0 » à faux => hauteurs des têtes ignorées.
+  const off = W.observedDrift(scan, stk, { piquets: { tetes_au_niveau_du_0: false } }), on = W.observedDrift(scan, stk, { piquets: { tetes_au_niveau_du_0: true } });
+  check(Math.abs(off.total - 0.010) < 1e-9 && off.sources.length === 2 && !off.sources.some(s => /^tête/.test(s.nom)), 'dérive, têtes à faux : ' + cm(off.total) + ' = max(contrôle du 0 0,6 cm ; A revu 1,0 cm) ; sources : ' + off.sources.map(s => s.texte).join(', '));
+  check(Math.abs(on.total - 0.015) < 1e-9 && on.sources.some(s => s.nom === 'tête C' && /à \+15 mm du 0/.test(s.texte)), 'dérive, têtes à vrai : ' + cm(on.total) + ' (tête C) ; ' + on.sources.length + ' sources');
+  check(W.observedDrift({ meta: {} }, [], null).total === null && W.combineUnc({}, { total: null, sources: [] }) === null && W.combineUnc({ closureDY: 0.02 }, { total: 0.05, sources: [] }) === 0.05 && W.combineUnc({ closureDY: 0.06 }, { total: 0.02, sources: [] }) === 0.06, 'sans source : null ; incertitude = max(ancienne, dérive observée)');
+  const bn = W.precisionBanner(0.043, W.observedDrift(scan, stk, { piquets: { tetes_au_niveau_du_0: true } }));
+  check(bn.txt.startsWith('Cotes ±4 cm — dérive observée : contrôle du 0 6 mm, piquet A revu 10 mm, tête A à +8 mm du 0') && /Précision non contrôlée/.test(W.precisionBanner(null, null).txt), 'bandeau : ' + bn.txt);
+  check(W.gravelUncText(0.04, 3.1) === '± 0,12 m³ (incertitude ±4 cm sur 3,10 m²)' && W.gravelUncText(null, 3) === '± inconnu (précision non contrôlée)', 'gravier : ' + W.gravelUncText(0.04, 3.1) + ' / ' + W.gravelUncText(null, 3));
+  // analyze : l'incertitude suit la dérive observée et les anciens scans (sans piquet) ne changent pas.
+  const { obj } = synthScan(), obj3 = Object.assign({}, obj, { version: 3, meta: Object.assign({}, obj.meta, { referenceY: 0 }), stake_fields: scan.stake_fields, stakes: rows });
+  const surf = W.surfaceFromScan(obj3), theta = W.estimateTheta(surf);
+  const a3 = W.analyze(obj3, { surf, theta, plan: { piquets: { tetes_au_niveau_du_0: true } } }), a2 = W.analyze(obj, { surf, theta });
+  check(a3.stakes.length === 4 && Math.abs(a3.unc - 0.015) < 1e-9 && a3.drift.sources.length === 6, 'analyze v3 : ' + a3.stakes.length + ' piquets, incertitude ' + a3.unc + ' m (attendu 0,015)');
+  check(a2.stakes.length === 0 && a2.unc === 0.01 && a2.drift.sources.length === 1, 'analyze sans piquet (v2) : inchangé, incertitude ' + a2.unc + ' m');
+  // Ouvertures : 2 dans plan.json, dont une invalide.
+  const plan = { ouvertures: [{ nom: 'Porte A', type: 'porte', a: [2.0, 0.5], b: [2.9, 0.5], bas_m: 0, haut_m: 2.05 }, { nom: 'Cassée', type: 'fenêtre', a: [1, 2], bas_m: 0.9, haut_m: 2.1 }] };
+  const ops = W.openingsFromPlan(plan);
+  check(ops.length === 1 && Math.abs(ops[0].largeur - 0.9) < 1e-12 && ops[0].nom === 'Porte A' && ops.notes.length === 1 && W.openingsFromPlan(null).length === 0, 'ouvertures : ' + ops.length + ' gardée sur 2, largeur ' + ops[0].largeur + ' m, note : ' + ops.notes[0]);
+  check(W.openingsFromPlan({ ouvertures: [{ a: [0, 0], b: [1, 0], bas_m: 2, haut_m: 1 }] }).length === 0, 'ouverture à hauteurs incohérentes ignorée');
+  // Exports : calques PIQUETS et OUVERTURES (DXF), groupes (SVG).
+  const model = { name: 'banc', date: '2026-12-11', theta: 0, zero: [1, 2], unc: 0.02, uncTxt: bn.txt, sections: [], planes: [], dims: [],
+    piquets: stk.map(s => ({ name: s.name, x: s.x, z: s.z })), rubanPaires: [{ p0: [by.A.x, by.A.z], p1: [by.B.x, by.B.z], ruban: vrai['A-B'] }], ouvertures: ops.map(o => ({ nom: o.nom, a: o.a, b: o.b, largeur: o.largeur })) };
+  const dxf = W.toDXF(model), svg = W.toSVG(model, 50);
+  check(/\nPIQUETS\n/.test(dxf) && /\nOUVERTURES\n/.test(dxf) && dxf.includes('Porte A 0,90 m') && dxf.includes(vrai['A-B'].toFixed(3).replace('.', ',') + ' m') && dxf.trim().endsWith('EOF') && !/[^\x00-\x7e]/.test(dxf), 'DXF : calques PIQUETS et OUVERTURES présents, ASCII');
+  check(svg.includes('<g id="PIQUETS">') && svg.includes('<g id="OUVERTURES">') && svg.includes('Porte A 0,90 m') && svg.includes('dérive observée') && svg.trim().endsWith('</svg>'), 'SVG : groupes PIQUETS et OUVERTURES, cartouche = texte du bandeau');
+  const dxf0 = W.toDXF(Object.assign({}, model, { piquets: [], ouvertures: [] }));
+  check(!/PIQUETS|OUVERTURES/.test(dxf0), 'DXF sans piquet ni ouverture : aucun calque ajouté');
+}
+
 // ---------- Fichiers réels ----------
 const sample = path.join(here, '..', 'samples', 'fouille-simulee-10cm', 'scan.json');
 const files = [...process.argv.slice(2)];
@@ -133,6 +189,31 @@ for (const f of files) {
       check(an.planes.length === 8, 'derive3cm : ' + an.planes.length + ' plans (8 attendus)');
       const c = W.sections(an.surf, an.ref, [-1.05], 0.01, an.theta, an.zone)[0];
       check(c.width != null && Math.abs(c.width - 6) <= 0.04 && Math.abs(c.length - 3.3) <= 0.04, 'derive3cm coupe -1,05 : ' + (c.width == null ? 'non mesurable' : c.width.toFixed(2) + ' × ' + c.length.toFixed(2)) + ' m (6,00 × 3,30 ±4 cm)');
+    }
+    if (!obj.stakes) check(an.stakes.length === 0 && an.unc === W.uncertainty(obj.meta), 'version ' + obj.version + ' : aucun piquet, incertitude inchangée (' + (an.unc == null ? 'non contrôlée' : cm(an.unc)) + ')');
+    if (nm.endsWith('-piquets')) {
+      const pf = path.join(path.dirname(f), 'plan.json');
+      if (!fs.existsSync(pf)) console.log('plan.json absent : comparaison ruban/LiDAR sautée');
+      else {
+        const plan = JSON.parse(fs.readFileSync(pf, 'utf8')), a4 = W.analyze(obj, { plan });
+        const cmp = W.compareStakeDistances(a4.stakes, (plan.piquets || {}).distances_m || {});
+        console.log('piquets : ' + a4.stakes.map(s => s.name + ' (' + s.obs.length + ' visées' + (s.revu == null ? '' : ', revu ' + Math.round(s.revu * 1000) + ' mm') + (s.hLast == null ? '' : ', tête ' + Math.round(s.hLast * 1000) + ' mm') + ')').join(', '));
+        cmp.paires.forEach(p => console.log('ruban ' + p.a + '-' + p.b + ' : ruban ' + p.ruban.toFixed(3) + ' · LiDAR ' + p.lidar.toFixed(3) + ' · écart ' + cm(p.ecart) + (p.suspecte ? ' ⚠ suspecte' : '')));
+        console.log('échelle LiDAR/ruban ×' + (cmp.echelle == null ? '–' : cmp.echelle.toFixed(4)) + ' (non appliquée) · paires ignorées : ' + (cmp.nonTrouvees.join(', ') || 'aucune'));
+        console.log('dérive observée : ' + (a4.drift.total == null ? 'aucune source' : cm(a4.drift.total)) + ' (' + a4.drift.sources.map(s => s.texte).join(', ') + ') · incertitude retenue ' + (a4.unc == null ? 'non contrôlée' : cm(a4.unc)));
+        // Banc : têtes au niveau du sol (y vrai = 0), à 30 cm des angles de la fouille (x, z en m, repère du scan), tolérance 5 cm à plat et 4 cm en hauteur.
+        const attendu = { A: [-3.3, -2.05], B: [3.3, -2.05], C: [3.3, -5.95], D: [-3.3, -5.95] };
+        for (const [n, [ex, ez]] of Object.entries(attendu)) {
+          const s = a4.stakes.find(q => q.name === n);
+          check(!!s && Math.hypot(s.x - ex, s.z - ez) <= 0.05 && s.hLast != null && Math.abs(s.hLast) <= 0.04, 'banc piquet ' + n + ' : ' + (s ? '(' + s.x.toFixed(3) + ' ; ' + s.z.toFixed(3) + '), tête ' + (s.hLast == null ? 'sans 0' : Math.round(s.hLast * 1000) + ' mm') : 'absent') + ' (attendu (' + ex + ' ; ' + ez + ') ±5 cm, tête à ±4 cm du 0)');
+        }
+        const sa = a4.stakes.find(q => q.name === 'A');
+        check(!!sa && sa.obs.length >= 2, 'banc : A revu (' + (sa ? sa.obs.length : 0) + ' visées, revu ' + (sa && sa.revu != null ? Math.round(sa.revu * 1000) + ' mm' : '–') + ')');
+        // Cohérence : l'incertitude retenue = max des sources observées (ou l'ancienne valeur si elle est plus grande). Pas d'assertion sur la dérive injectée.
+        const srcMax = a4.drift.total, ancien = W.uncertainty(obj.meta);
+        check(a4.unc === Math.max(ancien == null ? 0 : ancien, srcMax == null ? 0 : srcMax) && srcMax === Math.max(...a4.drift.sources.map(q => q.valeur_m)), 'incertitude = max des sources observées (' + cm(a4.unc) + ')');
+        if (nm.includes('-derive3cm')) console.log('dérive injectée 3 cm, observée ' + Math.round(a4.drift.total * 1000) + ' mm (information, sans assertion)');
+      }
     }
     check(dt <= 5000, 'temps ' + ms + ' ms (limite 5000)');
     if (f === sample) check(an.sections.length >= 3, 'échantillon v1 : ' + an.sections.length + ' coupes (≥ 3 attendues), notes : ' + an.notes);

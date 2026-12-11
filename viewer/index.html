@@ -69,8 +69,8 @@ table.t th:first-child,table.t td:first-child{text-align:left}
     <div class="sub" id="subtitle">Chargement du relevé…</div>
   </div>
   <div class="bar">
-    <label class="btn" for="file" tabindex="0">Ouvrir un scan (.zip ou scan.json)</label>
-    <input id="file" type="file" accept=".zip,.json,application/json,application/zip" hidden>
+    <label class="btn" for="file" tabindex="0">Ouvrir un scan (.zip ou scan.json, + plan.json)</label>
+    <input id="file" type="file" accept=".zip,.json,application/json,application/zip" multiple hidden>
   </div>
 </header>
 <div id="drop"><div><h2>Aucun relevé chargé</h2><p class="note">Choisis le .zip exporté par l'app LidarPlan (ou son scan.json) avec le bouton en haut.</p></div></div>
@@ -84,7 +84,7 @@ table.t th:first-child,table.t td:first-child{text-align:left}
         <button data-mode="pan" aria-pressed="true">Déplacer</button><button data-mode="measure" aria-pressed="false">Mesurer</button><button data-mode="ref" aria-pressed="false">Poser le 0</button><button data-mode="rect" aria-pressed="false">Zone</button><button id="bMurs" aria-pressed="false" title="Plans moyens des murs, cotes intérieures">Murs</button>
       </span>
       <span class="seg" role="group" aria-label="Couleur">
-        <button data-color="height" aria-pressed="true">Hauteurs</button><button data-color="thick" aria-pressed="false">Épaisseur gravier</button><button id="bCourbes" aria-pressed="false" title="Courbes de niveau de la fouille">Courbes</button>
+        <button data-color="height" aria-pressed="true">Hauteurs</button><button data-color="thick" aria-pressed="false">Épaisseur gravier</button><button id="bCourbes" aria-pressed="false" title="Courbes de niveau de la fouille">Courbes</button><button id="bPiquets" aria-pressed="false" title="Piquets, distances au ruban et ouvertures du plan.json">Piquets</button>
       </span>
     </div>
     <div class="bar">
@@ -104,6 +104,7 @@ table.t th:first-child,table.t td:first-child{text-align:left}
       <h2>Gravier jusqu'au niveau cible</h2>
       <div class="big num" id="vol">–</div>
       <div class="note" id="volSub"></div>
+      <div class="note" id="volUnc"></div>
       <label class="f">Niveau cible (m / 0) <input id="target" type="number" step="0.01"></label>
       <label class="f">Zone
         <select id="zone"><option value="auto">Sol sous un seuil</option><option value="rect">Rectangle dessiné</option><option value="all">Tout le relevé</option></select>
@@ -118,6 +119,10 @@ table.t th:first-child,table.t td:first-child{text-align:left}
       <h2>Relevé</h2>
       <dl class="kv" id="info"></dl>
       <p class="note">Le 0 vaut <span id="refTxt">–</span>. Outil « Poser le 0 » : clique sur un repère (bord du trou, seuil). Hauteurs au barycentre réel des points LiDAR de chaque case.</p>
+    </section>
+    <section id="piquets">
+      <h2>Piquets</h2>
+      <div id="stakeBody"></div>
     </section>
     <section id="fouille">
       <h2>Fouille et parois</h2>
@@ -514,7 +519,122 @@ function fmtM(v) { return (v < 0 ? '−' : '') + Math.abs(v).toFixed(2).replace(
 function fmtCote(v, unc) { return fmtM(v) + (unc == null ? ' (non contrôlé)' : ' ± ' + Math.max(1, Math.round(unc * 100)) + ' cm'); }
 function precisionTxt(unc) { return unc == null ? 'précision non contrôlée : vérifier au mètre ruban' : 'cotes ±' + Math.max(1, Math.round(unc * 100)) + ' cm'; }
 
-// Analyse complète d'un scan.json (version 1 ou 2). opts : { ref, theta, surf } facultatifs. Pas de fouille : sections vides.
+// ----- Piquets, ruban, dérive observée, ouvertures (scan version 3 et plan.json). Règle n°1 : la visionneuse ne modifie JAMAIS
+// la géométrie du scan : pas de recalage, pas de mise à l'échelle, pas de correction de niveau. Elle mesure, compare et affiche.
+const okNum = v => typeof v === 'number' && isFinite(v);
+const mmTxt = v => Math.round(Math.abs(v) * 1000) + ' mm';
+const fmtM3 = v => v.toFixed(3).replace('.', ',') + ' m';
+// Piquets du scan (stake_fields / stakes, mm, repère ARKit) : une ligne par visée, regroupées par lettre dans l'ordre de la première visée.
+// refY : niveau du 0 en m (défaut meta.referenceY) ; sans 0, les hauteurs valent null. Unités de sortie : m.
+function stakesFromScan(scan, refY) {
+  const meta = (scan && scan.meta) || {}, ref = refY !== undefined ? refY : meta.referenceY;
+  const rows = scan && Array.isArray(scan.stakes) ? scan.stakes : [], sf = (scan && scan.stake_fields) || ['name', 'x', 'y', 'z', 'spread', 't_s'];
+  const iN = sf.indexOf('name'), iX = sf.indexOf('x'), iY = sf.indexOf('y'), iZ = sf.indexOf('z'), iS = sf.indexOf('spread'), iT = sf.indexOf('t_s');
+  const by = new Map(), out = [];
+  for (const r of rows) {
+    if (!Array.isArray(r) || iN < 0 || !okNum(r[iX]) || !okNum(r[iY]) || !okNum(r[iZ])) continue;
+    const name = String(r[iN]); let s = by.get(name);
+    if (!s) { s = { name, obs: [] }; by.set(name, s); out.push(s); }
+    s.obs.push({ x: r[iX] / 1000, y: r[iY] / 1000, z: r[iZ] / 1000, spread: okNum(r[iS]) ? r[iS] / 1000 : null, t: okNum(r[iT]) ? r[iT] : null });
+  }
+  for (const s of out) {
+    if (s.obs.every(o => o.t != null)) s.obs.sort((p, q) => p.t - q.t);
+    const o = s.obs, f = o[0], l = o[o.length - 1];
+    s.x = o.reduce((a, p) => a + p.x, 0) / o.length; s.z = o.reduce((a, p) => a + p.z, 0) / o.length;
+    s.hFirst = okNum(ref) ? f.y - ref : null; s.hLast = okNum(ref) ? l.y - ref : null;
+    s.revu = o.length > 1 ? Math.hypot(l.x - f.x, l.y - f.y, l.z - f.z) : null; s.revuY = o.length > 1 ? l.y - f.y : null;
+  }
+  return out;
+}
+// Distance au ruban d'une paire, « A-B » ou « B-A » ; null si absente ou invalide.
+function pairValue(dist, a, b) {
+  if (!dist) return null;
+  const v = dist[a + '-' + b] != null ? dist[a + '-' + b] : dist[b + '-' + a];
+  return okNum(v) && v > 0 ? v : null;
+}
+// Distances au ruban effectives : plan.json puis saisies (edits : { 'A-B': m | null }, null = effacée), clés dans l'ordre des piquets.
+// Les paires dont un piquet n'existe pas sont conservées telles quelles : compareStakeDistances les liste à part.
+function rubanEffective(stakes, planDist, edits) {
+  const out = {}, canon = new Set(), has = k => !!edits && Object.prototype.hasOwnProperty.call(edits, k);
+  for (let i = 0; i < stakes.length; i++) for (let j = i + 1; j < stakes.length; j++) {
+    const a = stakes[i].name, b = stakes[j].name, k = a + '-' + b; canon.add(k); canon.add(b + '-' + a);
+    let v = pairValue(planDist, a, b);
+    if (has(k)) v = okNum(edits[k]) && edits[k] > 0 ? edits[k] : null;
+    if (v != null) out[k] = v;
+  }
+  for (const k of Object.keys(planDist || {})) if (!canon.has(k)) out[k] = planDist[k];
+  return out;
+}
+// Ruban contre LiDAR, paire par paire. L'échelle (médiane des lidar/ruban) est rendue, JAMAIS appliquée ; le résidu r = lidar − s·ruban
+// désigne la paire fautive (|r| > max(2 cm ; 3 × MAD des résidus)).
+function compareStakeDistances(stakes, distances) {
+  const by = new Map((stakes || []).map(s => [s.name, s])), paires = [], nonTrouvees = [], vues = new Set();
+  for (const k of Object.keys(distances || {})) {
+    const m = String(k).split('-'), A = m.length === 2 ? by.get(m[0].trim()) : null, B = m.length === 2 ? by.get(m[1].trim()) : null, v = distances[k];
+    if (!A || !B || A === B || !okNum(v) || !(v > 0)) { nonTrouvees.push(k); continue; }
+    const id = [A.name, B.name].sort().join('-'); if (vues.has(id)) { nonTrouvees.push(k); continue; } vues.add(id);
+    const lidar = Math.hypot(A.x - B.x, A.z - B.z);
+    paires.push({ a: A.name, b: B.name, lidar, ruban: v, ecart: lidar - v, residu: 0, suspecte: false });
+  }
+  const echelle = paires.length ? medianOf(paires.map(p => p.lidar / p.ruban)) : null;
+  let seuil = null;
+  if (echelle != null) {
+    for (const p of paires) p.residu = p.lidar - echelle * p.ruban;
+    const rs = paires.map(p => p.residu), med = medianOf(rs), mad = medianOf(rs.map(r => Math.abs(r - med)));
+    seuil = Math.max(0.02, 3 * mad);
+    for (const p of paires) p.suspecte = Math.abs(p.residu) > seuil;
+  }
+  return { paires, echelle, nonTrouvees, seuil };
+}
+// Dérive observée (m) : max des |valeurs| du contrôle du 0, des piquets revus et (si plan.json dit « têtes au niveau du 0 ») de la hauteur lue des têtes.
+// Jamais un résidu d'ajustement. sources : [{ nom, valeur_m, texte }] ; total = null sans aucune source.
+function observedDrift(scan, stakes, planJson) {
+  const meta = (scan && scan.meta) || {}, sources = [];
+  const cz = Math.max(okNum(meta.closureDY) ? Math.abs(meta.closureDY) : -1, okNum(meta.closureDH) ? Math.abs(meta.closureDH) : -1);
+  if (cz >= 0) sources.push({ nom: 'contrôle du 0', valeur_m: cz, texte: 'contrôle du 0 ' + mmTxt(cz) });
+  for (const s of stakes || []) if (s.revu != null) sources.push({ nom: 'piquet ' + s.name + ' revu', valeur_m: s.revu, texte: 'piquet ' + s.name + ' revu ' + mmTxt(s.revu) });
+  if (planJson && planJson.piquets && planJson.piquets.tetes_au_niveau_du_0 === true)
+    for (const s of stakes || []) if (s.hLast != null) sources.push({ nom: 'tête ' + s.name, valeur_m: Math.abs(s.hLast), texte: 'tête ' + s.name + ' à ' + (s.hLast < 0 ? '−' : '+') + mmTxt(s.hLast) + ' du 0' });
+  return { total: sources.length ? Math.max(...sources.map(s => s.valeur_m)) : null, sources };
+}
+// Incertitude des cotes = max(ancienne valeur, dérive observée) ; null si ni l'une ni l'autre.
+function combineUnc(meta, drift) {
+  const u0 = uncertainty(meta), d = drift ? drift.total : null;
+  return u0 == null && d == null ? null : Math.max(u0 == null ? 0 : u0, d == null ? 0 : d);
+}
+// Texte du bandeau de précision (et du cartouche SVG).
+function precisionBanner(unc, drift) {
+  if (unc == null) return { warn: true, txt: 'Précision non contrôlée : revise le 0 en fin de scan et vérifie une cote au mètre ruban' };
+  const src = drift && drift.sources && drift.sources.length ? ' — dérive observée : ' + drift.sources.map(s => s.texte).join(', ') : ' (contrôle du 0)';
+  return { warn: false, txt: 'Cotes ±' + Math.max(1, Math.round(unc * 100)) + ' cm' + src };
+}
+// Fourchette sur le volume : V = X × S (X incertitude en m, S surface en m²).
+function gravelUncText(unc, surface) {
+  if (unc == null) return '± inconnu (précision non contrôlée)';
+  const c2 = v => v.toFixed(2).replace('.', ',');
+  return '± ' + c2(unc * surface) + ' m³ (incertitude ±' + Math.max(1, Math.round(unc * 100)) + ' cm sur ' + c2(surface) + ' m²)';
+}
+// Ouvertures de plan.json (repère du scan, m) : liste validée {nom, type, a, b, largeur, bas, haut, note} ; les invalides sont ignorées,
+// et la propriété .notes de la liste dit pourquoi.
+function openingsFromPlan(planJson) {
+  const out = [], notes = [], src = planJson && Array.isArray(planJson.ouvertures) ? planJson.ouvertures : [];
+  const pt = p => Array.isArray(p) && p.length === 2 && okNum(p[0]) && okNum(p[1]);
+  src.forEach((o, i) => {
+    const lbl = 'ouverture n°' + (i + 1) + (o && o.nom ? ' (' + o.nom + ')' : '');
+    if (!o || typeof o !== 'object' || !pt(o.a) || !pt(o.b)) { notes.push(lbl + ' ignorée : points a et b invalides'); return; }
+    const largeur = Math.hypot(o.b[0] - o.a[0], o.b[1] - o.a[1]);
+    if (!(largeur > 0)) { notes.push(lbl + ' ignorée : largeur nulle'); return; }
+    const bas = o.bas_m == null ? null : o.bas_m, haut = o.haut_m == null ? null : o.haut_m;
+    if ((bas != null && !okNum(bas)) || (haut != null && !okNum(haut)) || (bas != null && haut != null && haut <= bas)) { notes.push(lbl + ' ignorée : hauteurs invalides'); return; }
+    const type = String(o.type || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+    out.push({ nom: String(o.nom || 'Ouverture ' + (i + 1)), type, a: [o.a[0], o.a[1]], b: [o.b[0], o.b[1]], largeur, bas, haut, note: String(o.note || '') });
+  });
+  out.notes = notes;
+  return out;
+}
+
+// Analyse complète d'un scan.json (version 1, 2 ou 3). opts : { ref, theta, surf, plan, stakeRef } facultatifs. Pas de fouille : sections vides.
+// stakeRef : niveau du 0 pour les hauteurs des piquets (défaut meta.referenceY ; null = 0 inconnu).
 function analyze(obj, opts = {}) {
   const surf = opts.surf || surfaceFromScan(obj), meta = obj.meta || {};
   let ref = opts.ref;
@@ -528,10 +648,12 @@ function analyze(obj, opts = {}) {
   const deep = secs.filter(s => s.h >= dl.fond + 0.08), top = secs.find(s => s.h <= -0.10) || secs[0], bottom = deep[deep.length - 1];
   const slopes = top && bottom && top !== bottom ? wallSlopes(top, bottom, top.h - bottom.h) : null;
   const wp = wallPlanes(surf, theta);
-  return { surf, ref, theta, zone, levels: dl.levels, fond: dl.fond, sections: secs, slopes, slopeFrom: top ? top.h : null, slopeTo: bottom ? bottom.h : null, planes: wp.planes, dedoublements: wp.dedoublements, notes: wp.note, dims: roomDims(wp.planes), unc: uncertainty(meta) };
+  const stakes = stakesFromScan(obj, opts.stakeRef !== undefined ? opts.stakeRef : meta.referenceY), drift = observedDrift(obj, stakes, opts.plan);
+  return { surf, ref, theta, zone, levels: dl.levels, fond: dl.fond, sections: secs, slopes, slopeFrom: top ? top.h : null, slopeTo: bottom ? bottom.h : null, planes: wp.planes, dedoublements: wp.dedoublements, notes: wp.note, dims: roomDims(wp.planes), unc: combineUnc(meta, drift), stakes, drift };
 }
 
-// ----- Exports. model : { name, date, theta, zero:[x,z]|null, unc, sections:[{h, outline}], planes:[{lines, dedouble}], dims:[{p0,p1,dist,...}] }
+// ----- Exports. model : { name, date, theta, zero:[x,z]|null, unc, uncTxt?, sections:[{h, outline}], planes:[{lines, dedouble}], dims:[{p0,p1,dist,...}],
+//   piquets?:[{name,x,z}], rubanPaires?:[{p0:[x,z],p1:[x,z],ruban}], ouvertures?:[{nom,a,b,largeur}] }
 const asciiTxt = t => String(t).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/±/g, '+/-').replace(/−/g, '-').replace(/[^\x20-\x7e]/g, '?');
 // Morceaux continus d'un contour fermé (les trous restent des trous). Contour sans trou : un seul morceau fermé.
 function outlineRuns(o) {
@@ -547,6 +669,9 @@ function toDXF(model) {
   const P = (x, z) => { const [u, v] = toUVfixed(x, z, th); return [(u - z0[0]) * 1000, (v - z0[1]) * 1000]; };   // mm
   const L = [], g = (c, v) => { L.push(String(c)); L.push(String(v)); }, f = v => (Math.round(v * 10) / 10).toString();
   const layers = [['COURBES', 5], ['MURS', 7], ['COTES', 1], ['ZERO', 3]];
+  const hasP = (model.piquets || []).length > 0, hasO = (model.ouvertures || []).length > 0;
+  if (hasP) layers.push(['PIQUETS', 2]);
+  if (hasO) layers.push(['OUVERTURES', 4]);
   g(0, 'SECTION'); g(2, 'HEADER'); g(9, '$ACADVER'); g(1, 'AC1009'); g(0, 'ENDSEC');
   g(0, 'SECTION'); g(2, 'TABLES');
   g(0, 'TABLE'); g(2, 'LTYPE'); g(70, 1); g(0, 'LTYPE'); g(2, 'CONTINUOUS'); g(70, 0); g(3, 'Solid line'); g(72, 65); g(73, 0); g(40, 0); g(0, 'ENDTAB');
@@ -561,6 +686,11 @@ function toDXF(model) {
   }
   for (const pl of model.planes || []) for (const l of pl.lines || []) line('MURS', P(l.x0, l.z0), P(l.x1, l.z1));
   for (const d of model.dims || []) { const a = P(d.p0[0], d.p0[1]), b = P(d.p1[0], d.p1[1]); line('COTES', a, b); text('COTES', [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 100, fmtCote(d.dist, model.unc)); }
+  if (hasP) {
+    for (const s of model.piquets) { const c = P(s.x, s.z); line('PIQUETS', [c[0] - 50, c[1]], [c[0] + 50, c[1]]); line('PIQUETS', [c[0], c[1] - 50], [c[0], c[1] + 50]); text('PIQUETS', [c[0] + 70, c[1] + 70], 100, s.name); }
+    for (const r of model.rubanPaires || []) { const a = P(r.p0[0], r.p0[1]), b = P(r.p1[0], r.p1[1]); line('PIQUETS', a, b); text('PIQUETS', [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 100, fmtM3(r.ruban)); }
+  }
+  for (const o of model.ouvertures || []) { const a = P(o.a[0], o.a[1]), b = P(o.b[0], o.b[1]); line('OUVERTURES', a, b); text('OUVERTURES', [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 100, o.nom + ' ' + fmtM(o.largeur)); }
   if (model.zero) { g(0, 'POINT'); g(8, 'ZERO'); g(10, 0); g(20, 0); g(30, 0); text('ZERO', [60, 60], 100, '0'); }
   g(0, 'ENDSEC'); g(0, 'EOF');
   return L.join('\n') + '\n';
@@ -592,19 +722,44 @@ function toSVG(model, scale = 50) {
     body.push('<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="#e8590c" stroke-width="0.25"/>');
     body.push('<text x="' + f((a[0] + b[0]) / 2) + '" y="' + f((a[1] + b[1]) / 2 - 1) + '" font-size="3" text-anchor="middle" fill="#e8590c">' + E(fmtCote(d.dist, model.unc)) + '</text>');
   }
+  if ((model.piquets || []).length) {
+    body.push('<g id="PIQUETS">');
+    for (const r of model.rubanPaires || []) {
+      const a = P(r.p0[0], r.p0[1]), b = P(r.p1[0], r.p1[1]); all.push(a, b);
+      body.push('<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="#b8860b" stroke-width="0.2" stroke-dasharray="1.5 1"/>');
+      body.push('<text x="' + f((a[0] + b[0]) / 2) + '" y="' + f((a[1] + b[1]) / 2 - 1) + '" font-size="2.5" text-anchor="middle" fill="#b8860b">' + E(fmtM3(r.ruban)) + '</text>');
+    }
+    for (const s of model.piquets) {
+      const c = P(s.x, s.z); all.push(c);
+      body.push('<path d="M' + f(c[0] - 2) + ' ' + f(c[1]) + 'L' + f(c[0] + 2) + ' ' + f(c[1]) + 'M' + f(c[0]) + ' ' + f(c[1] - 2) + 'L' + f(c[0]) + ' ' + f(c[1] + 2) + '" stroke="#b8860b" stroke-width="0.4" fill="none"/>');
+      body.push('<text x="' + f(c[0] + 2.5) + '" y="' + f(c[1] - 2.5) + '" font-size="3.5" font-weight="bold" fill="#b8860b">' + E(s.name) + '</text>');
+    }
+    body.push('</g>');
+  }
+  if ((model.ouvertures || []).length) {
+    body.push('<g id="OUVERTURES">');
+    for (const o of model.ouvertures) {
+      const a = P(o.a[0], o.a[1]), b = P(o.b[0], o.b[1]); all.push(a, b);
+      body.push('<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="#1c6dd0" stroke-width="1.2"/>');
+      body.push('<text x="' + f((a[0] + b[0]) / 2) + '" y="' + f((a[1] + b[1]) / 2 - 2) + '" font-size="3" text-anchor="middle" fill="#1c6dd0">' + E(o.nom + ' ' + fmtM(o.largeur)) + '</text>');
+    }
+    body.push('</g>');
+  }
   if (model.zero) { all.push([0, 0]); body.push('<circle cx="0" cy="0" r="1.2" fill="#e8590c"/><text x="2" y="-2" font-size="3" fill="#e8590c">0</text>'); }
   let x0 = Math.min(...all.map(p => p[0]), 0) - 15, x1 = Math.max(...all.map(p => p[0]), 0) + 15, y0 = Math.min(...all.map(p => p[1]), 0) - 15, y1 = Math.max(...all.map(p => p[1]), 0) + 15;
   x1 = Math.max(x1, x0 + 120);
-  const cy = y1 + 3, W = x1 - x0, H = y1 - y0 + 28;
-  const cart = [(model.name || 'Relevé') + ' — échelle 1:' + scale, 'Date : ' + (model.date || ''), (model.unc == null ? 'Précision non contrôlée : vérifier au mètre ruban' : 'Cotes ±' + Math.max(1, Math.round(model.unc * 100)) + ' cm')];
-  const cartouche = '<rect x="' + f(x0 + 3) + '" y="' + f(cy) + '" width="' + f(W - 6) + '" height="21" fill="none" stroke="#23252b" stroke-width="0.3"/>' +
+  // Précision du cartouche : le texte du bandeau (model.uncTxt) si fourni, coupé en lignes à chaque « — ».
+  const uncLine = model.uncTxt || (model.unc == null ? 'Précision non contrôlée : vérifier au mètre ruban' : 'Cotes ±' + Math.max(1, Math.round(model.unc * 100)) + ' cm');
+  const cart = [(model.name || 'Relevé') + ' — échelle 1:' + scale, 'Date : ' + (model.date || ''), ...String(uncLine).split(' — ')];
+  const cy = y1 + 3, W = x1 - x0, H = y1 - y0 + 10 + 6 * cart.length;
+  const cartouche = '<rect x="' + f(x0 + 3) + '" y="' + f(cy) + '" width="' + f(W - 6) + '" height="' + (3 + 6 * cart.length) + '" fill="none" stroke="#23252b" stroke-width="0.3"/>' +
     cart.map((t, i) => '<text x="' + f(x0 + 6) + '" y="' + f(cy + 6 + i * 6) + '" font-size="3.5" fill="#23252b">' + E(t) + '</text>').join('');
   return '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="' + f(W) + 'mm" height="' + f(H) + 'mm" viewBox="' + f(x0) + ' ' + f(y0) + ' ' + f(W) + ' ' + f(H) + '" font-family="sans-serif">\n<rect x="' + f(x0) + '" y="' + f(y0) + '" width="' + f(W) + '" height="' + f(H) + '" fill="#fff"/>\n' + body.join('\n') + '\n' + cartouche + '\n</svg>\n';
 }
 // END WALLS
 
 let S = null;
-const st = { view: 'plan', mode: 'pan', color: 'height', theta: 0, s: 40, tx: 0, ty: 0, ref: 0, target: -1.05, zone: 'auto', thr: -0.6, rect: null, ms: [], dens: 1.6, marg: 10, pend: null, courbes: false, murs: false };
+const st = { view: 'plan', mode: 'pan', color: 'height', theta: 0, s: 40, tx: 0, ty: 0, ref: 0, target: -1.05, zone: 'auto', thr: -0.6, rect: null, ms: [], dens: 1.6, marg: 10, pend: null, courbes: false, murs: false, piquets: false, edits: { tetes: null, ruban: {} } };
 const cv = $('#plan'), ctx = cv.getContext('2d'), fig = $('#fig'), tip = $('#tip');
 let off = null, offDirty = true, zoneMask = null;
 
@@ -648,9 +803,11 @@ function parse(obj, metaOverride) {
   return { meta, cell: meta.grid.cellSize, N, A, D, minI, maxI, minK, maxK, Wd, Hd, grid, vox, traj };
 }
 
-function load(obj, metaOverride) {
+function load(obj, metaOverride, plan) {
   S = parse(obj, metaOverride);
-  S.obj = obj; S.surf = null; S.an = null; S.anWant = null;   // l'analyse des parois part après le premier affichage (voir scheduleAnalysis)
+  S.obj = obj; S.surf = null; S.an = null; S.anWant = null;
+  S.stakeSrc = { meta: S.meta, stake_fields: obj.stake_fields, stakes: obj.stakes };   // piquets (version 3) ; aucun piquet pour les versions 1 et 2
+  setPlan(plan);   // l'analyse des parois part après le premier affichage (voir scheduleAnalysis)
   const m = S.meta;
   $('#title').textContent = m.name || 'Relevé LiDAR';
   const d = new Date(m.createdAt);
@@ -664,7 +821,7 @@ function load(obj, metaOverride) {
   S.p = pct;
   st.ref = (m.referenceY != null && isFinite(m.referenceY)) ? m.referenceY : pct(0.95);
   st.theta = autoTheta();
-  st.ms = []; st.rect = null; st.pend = null;
+  st.ms = []; st.rect = null; st.pend = null; st.edits = { tetes: null, ruban: {} };
   // Point 0 pris dans l'app (départ au 0) : dessiné sur le plan.
   st.refPt = (Array.isArray(m.referencePoint) && m.referencePoint.length === 3) ? [m.referencePoint[0], m.referencePoint[2]] : null;
   if (pct(0.95) - pct(0.05) < 0.3) { st.zone = 'all'; st.target = 0; st.thr = -0.3; }   // sol plat (pièce) : ragréage jusqu'au 0
@@ -677,14 +834,17 @@ function load(obj, metaOverride) {
 
 function save() {
   if (!S) return;
-  try { localStorage.setItem('lidarplan:' + S.meta.id, JSON.stringify({ ref: st.ref, target: st.target, thr: st.thr, theta: st.theta, ms: st.ms, dens: st.dens, marg: st.marg, zone: st.zone, rect: st.rect })); } catch (e) {}
+  try { localStorage.setItem('lidarplan:' + S.meta.id, JSON.stringify({ ref: st.ref, target: st.target, thr: st.thr, theta: st.theta, ms: st.ms, dens: st.dens, marg: st.marg, zone: st.zone, rect: st.rect, edits: st.edits })); } catch (e) {}
 }
 
 async function boot() {
   try {
     const r = await fetch('scan.json');
     if (!r.ok) throw new Error('absent');
-    load(await r.json());
+    const obj = await r.json();
+    let plan = null;
+    try { const rp = await fetch('plan.json'); if (rp.ok) plan = await rp.json(); } catch (e) {}   // plan.json facultatif : absent = aucune erreur
+    load(obj, null, plan);
   } catch (e) {
     $('#main').style.display = 'none'; $('#drop').style.display = 'grid';
     $('#subtitle').textContent = 'Aucun relevé à côté de la page.';
@@ -693,16 +853,22 @@ async function boot() {
 
 $('label[for=file]').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#file').click(); } });
 $('#file').addEventListener('change', async ev => {
-  const f = ev.target.files[0]; if (!f) return;
+  const files = [...ev.target.files], planF = files.find(x => x.name === 'plan.json'), f = files.find(x => x !== planF);
+  if (!files.length) return;
   try {
+    if (!f) {   // plan.json seul : appliqué au relevé déjà ouvert
+      if (!S) throw new Error('ouvre d\'abord un scan');
+      setPlan(JSON.parse(await planF.text())); S.an = null; S.anWant = null; recompute(); return;
+    }
     if (/\.zip$/i.test(f.name)) {
       if (!window.JSZip) throw new Error('Lecteur de zip non chargé (connexion ?)');
       const z = await JSZip.loadAsync(f);
       const find = n => Object.values(z.files).find(e => e.name.split('/').pop() === n);
       const sj = find('scan.json'); if (!sj) throw new Error('scan.json absent du zip');
       const mj = find('meta.json');
-      load(JSON.parse(await sj.async('string')), mj ? JSON.parse(await mj.async('string')) : null);
-    } else load(JSON.parse(await f.text()));
+      const pj = find('plan.json');
+      load(JSON.parse(await sj.async('string')), mj ? JSON.parse(await mj.async('string')) : null, pj ? JSON.parse(await pj.async('string')) : null);
+    } else load(JSON.parse(await f.text()), null, planF ? JSON.parse(await planF.text()) : null);
   } catch (e) { $('#subtitle').textContent = 'Lecture impossible : ' + e.message; }
 });
 
@@ -816,6 +982,7 @@ function recompute() {
   ];
   $('#info').innerHTML = info.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('');
   $('#refTxt').textContent = (S.meta.referenceY != null && Math.abs(st.ref - S.meta.referenceY) < 1e-4) ? 'le repère posé dans l\'app' : 'le niveau choisi ici (' + nf(st.ref, 3) + ' m en repère ARKit)';
+  updateVolUnc(); renderStakes();
   offDirty = true; draw(); drawProfile(); renderMeasures(); save();
   scheduleAnalysis();
 }
@@ -897,7 +1064,7 @@ function draw() {
     ctx.setLineDash([6, 4]); ctx.strokeStyle = '#e8590c'; ctx.lineWidth = 2; ctx.beginPath();
     pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
   }
-  drawFouille();
+  drawFouille(); drawPiquets();
   // Repère 0 (si posé sur un point) et mesures.
   if (st.refPt) { const [X, Y] = toS(st.refPt[0], st.refPt[1]); ctx.fillStyle = '#e8590c'; ctx.beginPath(); ctx.arc(X, Y, 6, 0, 7); ctx.fill(); ctx.fillStyle = '#fff'; ctx.font = '600 12px Barlow'; ctx.fillText('0', X - 3, Y + 4); }
   ctx.font = '600 14px "Barlow Condensed", Barlow'; ctx.lineWidth = 2;
@@ -1040,6 +1207,102 @@ function renderMeasures() {
 }
 $('#ms').addEventListener('click', e => { const i = e.target.dataset.del; if (i != null) { st.ms.splice(+i, 1); recompute(); } });
 
+// ---------- Piquets, ruban, ouvertures (plan.json) ----------
+// La visionneuse mesure et compare : rien ici ne déplace, ne met à l'échelle ni ne corrige le scan.
+function setPlan(plan) {
+  S.plan = plan && typeof plan === 'object' ? plan : null;
+  S.openings = openingsFromPlan(S.plan);
+}
+const planPiquets = () => (S && S.plan && S.plan.piquets) || {};
+const tetesOn = () => st.edits.tetes != null ? !!st.edits.tetes : planPiquets().tetes_au_niveau_du_0 === true;
+// Le 0 est connu s'il vient de l'app ou s'il a été posé ici ; sinon les hauteurs des têtes restent inconnues.
+const stakeRef = () => (S && (okNum(S.meta.referenceY) || st.refPt)) ? st.ref : null;
+function curStakes() {
+  const key = String(stakeRef());
+  if (!S.stk || S.stk.key !== key) S.stk = { key, val: stakesFromScan(S.stakeSrc, stakeRef()) };
+  return S.stk.val;
+}
+const planEff = () => ({ piquets: { tetes_au_niveau_du_0: tetesOn() } });
+// Après un changement de « têtes au niveau du 0 » : l'incertitude suit sans refaire l'analyse des parois.
+function refreshUnc() {
+  const an = S && S.an; if (!an) return;
+  an.stakes = curStakes(); an.drift = observedDrift({ meta: S.meta }, an.stakes, planEff()); an.unc = combineUnc(S.meta, an.drift);
+}
+function renderStakes() {
+  const box = $('#stakeBody'); if (!S) return;
+  const stk = curStakes();
+  S.cmp = null;
+  if (!stk.length) { box.innerHTML = '<p class="note">Aucun piquet visé dans ce scan.</p>'; return; }
+  const mm = v => v == null ? '–' : (v < 0 ? '−' : v > 0 ? '+' : '') + Math.abs(Math.round(v * 1000)) + ' mm';
+  const eff = rubanEffective(stk, planPiquets().distances_m, st.edits.ruban), h = [];
+  h.push('<table class="t"><tr><th>Piquet</th><th>Hauteur / 0</th><th>Revu</th><th>Visées</th></tr>' + stk.map(s =>
+    '<tr><td>' + esc(s.name) + '</td><td>' + esc(mm(s.hLast)) + '</td><td>' + esc(s.revu == null ? '–' : Math.round(s.revu * 1000) + ' mm') + '</td><td>' + s.obs.length + '</td></tr>').join('') + '</table>');
+  h.push('<label class="f" style="grid-template-columns:auto 1fr"><input type="checkbox" id="tetes"' + (tetesOn() ? ' checked' : '') + '> têtes au niveau du 0</label>');
+  for (let i = 0; i < stk.length; i++) for (let j = i + 1; j < stk.length; j++) {
+    const k = stk[i].name + '-' + stk[j].name;
+    h.push('<label class="f">Ruban ' + esc(k) + ' (m) <input type="number" step="0.001" min="0" data-pair="' + esc(k) + '" value="' + (eff[k] != null ? eff[k] : '') + '"></label>');
+  }
+  h.push('<div id="stakeCmp"></div>');
+  h.push('<p class="note">Les piquets servent de contrôle : le plan n\'est pas recalé dessus.</p>');
+  box.innerHTML = h.join('');
+  renderStakeCmp();
+}
+function renderStakeCmp() {
+  const el = $('#stakeCmp'); if (!S || !el) return;
+  const stk = curStakes(), cmp = compareStakeDistances(stk, rubanEffective(stk, planPiquets().distances_m, st.edits.ruban)), h = [];
+  S.cmp = cmp;
+  if (cmp.paires.length) {
+    h.push('<table class="t"><tr><th>Paire</th><th>Ruban</th><th>LiDAR</th><th>Écart</th></tr>' + cmp.paires.map(p =>
+      '<tr><td>' + esc(p.a + '-' + p.b) + '</td><td>' + esc(nf(p.ruban, 3)) + '</td><td>' + esc(nf(p.lidar, 3)) + '</td><td>' + esc(sg(p.ecart * 100, 1) + ' cm' + (p.suspecte ? ' ⚠' : '')) + '</td></tr>').join('') + '</table>');
+    h.push('<p class="note">Échelle LiDAR/ruban ×' + esc(nf(cmp.echelle, 4)) + ' (affichée, non appliquée)' + (cmp.paires.some(p => p.suspecte) ? ' · ⚠ paire suspecte : écart au-delà de ' + esc(nf(cmp.seuil * 100, 1)) + ' cm après l\'échelle.' : '') + '</p>');
+  }
+  if (cmp.nonTrouvees.length) h.push('<p class="note">Paires ignorées (piquet inconnu ou valeur invalide) : ' + esc(cmp.nonTrouvees.join(', ')) + '.</p>');
+  el.innerHTML = h.join('');
+}
+$('#stakeBody').addEventListener('input', e => {
+  const k = e.target.dataset && e.target.dataset.pair; if (!k) return;
+  const v = parseFloat(String(e.target.value).replace(',', '.'));
+  st.edits.ruban[k] = isFinite(v) && v > 0 ? v : null;
+  renderStakeCmp(); draw(); save();
+});
+$('#stakeBody').addEventListener('change', e => {
+  if (e.target.id !== 'tetes') return;
+  st.edits.tetes = e.target.checked; save(); refreshUnc(); renderFouille(); draw();
+});
+function drawPiquets() {
+  if (!st.piquets || !S) return;
+  const stk = curStakes(), by = new Map(stk.map(x => [x.name, x])), bg = getComputedStyle(document.body).backgroundColor, ink = getComputedStyle(document.body).color;
+  ctx.save(); ctx.textAlign = 'center'; ctx.font = '600 13px "Barlow Condensed", Barlow';
+  for (const p of (S.cmp && S.cmp.paires) || []) {   // distances au ruban : pointillé fin avec leur valeur
+    const A = by.get(p.a), B = by.get(p.b); if (!A || !B) continue;
+    const a = toS(A.x, A.z), b = toS(B.x, B.z), mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, txt = nf(p.ruban, 3) + ' m';
+    ctx.strokeStyle = '#d4a800'; ctx.lineWidth = 1; ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.setLineDash([]);
+    ctx.lineWidth = 3; ctx.strokeStyle = bg; ctx.strokeText(txt, mx, my - 4); ctx.fillStyle = ink; ctx.fillText(txt, mx, my - 4);
+  }
+  for (const o of S.openings || []) {   // ouvertures : trait épais (porte bleu, fenêtre cyan, autre gris), nom et largeur
+    const a = toS(o.a[0], o.a[1]), b = toS(o.b[0], o.b[1]), mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, txt = o.nom + ' · ' + nf(o.largeur, 2) + ' m';
+    ctx.strokeStyle = o.type === 'porte' ? '#1c6dd0' : o.type === 'fenetre' ? '#15aabf' : '#868e96'; ctx.lineWidth = 6; ctx.lineCap = 'butt';
+    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    ctx.lineWidth = 3; ctx.strokeStyle = bg; ctx.strokeText(txt, mx, my - 8); ctx.fillStyle = ink; ctx.fillText(txt, mx, my - 8);
+  }
+  ctx.font = '700 15px "Barlow Condensed", Barlow';
+  for (const s of stk) {   // piquets : cercle et lettre jaunes
+    const [X, Y] = toS(s.x, s.z);
+    ctx.fillStyle = '#ffd43b'; ctx.strokeStyle = '#14213d'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(X, Y, 6, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.lineWidth = 4; ctx.strokeStyle = '#14213d'; ctx.strokeText(s.name, X + 13, Y - 8); ctx.fillStyle = '#ffd43b'; ctx.fillText(s.name, X + 13, Y - 8);
+  }
+  ctx.restore();
+}
+// Fourchette du volume : ± (incertitude × surface de la zone calculée, cases non scannées estimées comprises).
+function updateVolUnc() {
+  const el = $('#volUnc'); if (!el) return;
+  el.textContent = volUncText();
+}
+function volUncText() {
+  if (!S || !S.summary || !S.summary.n || (!S.an && !S.anErr)) return '';
+  return gravelUncText(S.an ? S.an.unc : null, (S.summary.n + S.summary.holes) * S.cell * S.cell);
+}
+
 // ---------- Fouille et parois ----------
 // L'analyse (pure, bloc WALLS) tourne une fois après le chargement, puis à chaque changement du 0.
 let anTimer = 0;
@@ -1052,7 +1315,7 @@ function scheduleAnalysis() {
     if (S !== Sx) return;
     try {
       if (!Sx.surf) { Sx.surf = surfaceFromScan(Sx.obj); Sx.obj = null; }
-      Sx.an = analyze({ meta: Sx.meta }, { surf: Sx.surf, ref });
+      Sx.an = analyze(Sx.stakeSrc, { surf: Sx.surf, ref, plan: planEff(), stakeRef: stakeRef() });
       for (const sec of Sx.an.sections) sec.runs = outlineRuns(sec.outline);   // polylignes en coordonnées monde, calculées une fois
       Sx.anErr = null;
     } catch (e) { Sx.an = null; Sx.anErr = e.message; }
@@ -1066,10 +1329,11 @@ const sideOfNormal = (an, nx, nz) => {   // côté du plan où se trouve la paro
 };
 function renderFouille() {
   const body = $('#fouilleBody'), an = S && S.an;
-  if (!an) { $('#fouilleMsg').textContent = S && S.anErr ? 'Analyse impossible : ' + S.anErr : ''; body.innerHTML = ''; return; }
+  if (!an) { $('#fouilleMsg').textContent = S && S.anErr ? 'Analyse impossible : ' + S.anErr : ''; body.innerHTML = ''; updateVolUnc(); return; }
   $('#fouilleMsg').textContent = '';
   const unc = an.unc, cote = v => fmtCote(v, unc), h = [];
-  h.push('<div class="prec' + (unc == null ? ' warn' : '') + '">' + esc(unc == null ? 'Précision non contrôlée : revise le 0 en fin de scan et vérifie une cote au mètre ruban' : 'Cotes ±' + Math.max(1, Math.round(unc * 100)) + ' cm (contrôle du 0)') + '</div>');
+  const banner = precisionBanner(unc, an.drift);
+  h.push('<div class="prec' + (banner.warn ? ' warn' : '') + '">' + esc(banner.txt) + '</div>');
   const q = v => nf(v, 2).replace('-', '−');
   if (!an.sections.length) h.push('<p class="note">Pas de fouille détectée.</p>');
   else {
@@ -1093,6 +1357,7 @@ function renderFouille() {
   }
   body.innerHTML = h.join('');
   $('#dxf').disabled = $('#svg').disabled = false;
+  updateVolUnc();
 }
 function drawFouille() {
   const an = S && S.an; if (!an) return;
@@ -1136,6 +1401,11 @@ try { if (window.claude && typeof window.claude.use === 'function') window.claud
 function exportFile(ext, mime, make) {
   const an = S && S.an; if (!an) return;
   const m = S.meta, d = new Date(m.createdAt), model = { name: m.name || 'Relevé', date: isNaN(d) ? '' : d.toLocaleDateString('fr-FR'), theta: an.theta, zero: st.refPt, unc: an.unc, sections: an.sections, planes: an.planes, dims: an.dims };
+  if (an.unc != null) model.uncTxt = precisionBanner(an.unc, an.drift).txt;
+  const stk = curStakes(), by = new Map(stk.map(x => [x.name, x]));
+  model.piquets = stk.map(x => ({ name: x.name, x: x.x, z: x.z }));
+  model.rubanPaires = ((S.cmp && S.cmp.paires) || []).filter(p => by.has(p.a) && by.has(p.b)).map(p => ({ p0: [by.get(p.a).x, by.get(p.a).z], p1: [by.get(p.b).x, by.get(p.b).z], ruban: p.ruban }));
+  model.ouvertures = (S.openings || []).map(o => ({ nom: o.nom, a: o.a, b: o.b, largeur: o.largeur }));
   const name = (String(m.name || 'releve').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'releve') + '.' + ext;
   if (dlCap) {
     dlCap.save({ filename: name, data: make(model) }).catch(err => {
@@ -1153,6 +1423,7 @@ function exportFile(ext, mime, make) {
 $('#dxf').addEventListener('click', () => exportFile('dxf', 'application/dxf', toDXF));
 $('#svg').addEventListener('click', () => exportFile('svg', 'image/svg+xml', m => toSVG(m, 50)));
 $('#bCourbes').addEventListener('click', e => { st.courbes = !st.courbes; e.currentTarget.setAttribute('aria-pressed', st.courbes); draw(); });
+$('#bPiquets').addEventListener('click', e => { st.piquets = !st.piquets; e.currentTarget.setAttribute('aria-pressed', st.piquets); draw(); });
 $('#bMurs').addEventListener('click', e => { st.murs = !st.murs; e.currentTarget.setAttribute('aria-pressed', st.murs); draw(); });
 
 // ---------- Commandes ----------
@@ -1191,7 +1462,7 @@ $('#copy').addEventListener('click', async () => {
     'Zone : ' + nf((s.n + s.holes) * S.cell * S.cell, 2) + ' m² (dont ' + nf(s.holes * S.cell * S.cell, 2) + ' m² non scannés, estimés)',
     'Fond : ' + sg(s.fMin) + ' à ' + sg(s.fMax) + ' m ; épaisseur ' + nf(s.tMin * 100, 0) + ' à ' + nf(s.tMax * 100, 0) + ' cm (moy. ' + nf(s.tMean * 100, 0) + ')',
     'Volume net : ' + nf(s.total, 2) + ' m³ ; avec ' + st.marg + ' % : ' + nf(s.withM, 2) + ' m³ ≈ ' + nf(s.withM * st.dens, 1) + ' t',
-    'À creuser : ' + nf(s.dig, 3) + ' m³ (' + s.nDig + ' cases)', 'Maille ' + Math.round(S.cell * 100) + ' cm · relevé LiDAR iPhone (LidarPlan)'].join('\n');
+    'À creuser : ' + nf(s.dig, 3) + ' m³ (' + s.nDig + ' cases)', ...(volUncText() ? ['Incertitude : ' + volUncText()] : []), 'Maille ' + Math.round(S.cell * 100) + ' cm · relevé LiDAR iPhone (LidarPlan)'].join('\n');
   try { await navigator.clipboard.writeText(txt); $('#copied').textContent = 'Copié.'; } catch (e) { $('#copied').textContent = 'Copie refusée par le navigateur.'; }
 });
 

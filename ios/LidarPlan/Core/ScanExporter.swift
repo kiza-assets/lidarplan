@@ -38,6 +38,10 @@ struct ScanMeta: Codable, Identifiable, Equatable {
     var wallCell: Float? = nil
     var wallCellCount: Int? = nil
     var wallArea: Float? = nil
+    /// Visées de piquets (0.4) : une entrée par visée, un piquet revu apparaît plusieurs fois.
+    var stakes: [StakeObservation]? = nil
+    /// Nombre de piquets distincts.
+    var stakeCount: Int? = nil
 }
 
 extension ScanMeta {
@@ -53,6 +57,11 @@ extension ScanMeta {
         if let v = closureDY, !v.isFinite { m.closureDY = nil }
         if let v = closureDH, !v.isFinite { m.closureDH = nil }
         if let v = wallArea, !v.isFinite { m.wallArea = nil }
+        if let s = stakes {
+            let ok = s.filter(\.isFinite)
+            m.stakes = ok.isEmpty ? nil : ok
+            m.stakeCount = ok.isEmpty ? nil : Stakes.names(ok).count
+        }
         if !durationSeconds.isFinite { m.durationSeconds = 0 }
         return m
     }
@@ -81,8 +90,9 @@ struct MeshExport {
 enum ScanExporter {
 
     static let formatName = "lidarplan-scan"
-    /// 2 : ajout de la grille fine des murs (`walls`). La version 1 reste lisible par la visionneuse.
-    static let formatVersion = 2
+    /// 2 : ajout de la grille fine des murs (`walls`). 3 : visées de piquets (`stakes`).
+    /// Les versions 1 et 2 restent lisibles par la visionneuse.
+    static let formatVersion = 3
     /// Une case n'est exportée que si elle a reçu au moins ce nombre de points (anti-bruit).
     static let minVoxelCount: UInt32 = 2
 
@@ -121,7 +131,8 @@ enum ScanExporter {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let metaData = try encoder.encode(meta)
 
-            try scanJSON(metaData: metaData, grid: grid, walls: walls, snapshot: snapshot, trajectory: trajectory)
+            try scanJSON(metaData: metaData, grid: grid, walls: walls, snapshot: snapshot, trajectory: trajectory,
+                         stakes: meta.stakes ?? [])
                 .write(to: tmp.appendingPathComponent("scan.json"))
             try floorCSV(snapshot: snapshot, referenceY: meta.referenceY)
                 .write(to: tmp.appendingPathComponent("floor.csv"))
@@ -151,7 +162,7 @@ enum ScanExporter {
 
     /// scan.json — format compact, coordonnées en millimètres entiers.
     static func scanJSON(metaData: Data, grid: VoxelGrid, walls: WallGrid? = nil, snapshot: GridSnapshot,
-                         trajectory: [SIMD4<Float>]) -> Data {
+                         trajectory: [SIMD4<Float>], stakes: [StakeObservation] = []) -> Data {
         var out = String()
         out.reserveCapacity(grid.voxelCount * 40 + snapshot.columns.count * 40 + (walls?.cellCount ?? 0) * 36 + 4096)
         out += "{\n\"format\":\"\(formatName)\",\n\"version\":\(formatVersion),\n"
@@ -200,6 +211,17 @@ enum ScanExporter {
                 first = false
                 out += "[\(mm(p.x)),\(mm(p.y)),\(mm(p.z)),\(c.count),\(Int((n.x * 1000).rounded())),\(Int((n.y * 1000).rounded()))]"
             }
+            out += "\n],\n"
+        }
+
+        // Piquets : [nom, x_mm, y_mm, z_mm, dispersion_mm (null si visée forcée), t_s] — une ligne par visée.
+        if !stakes.isEmpty {
+            out += "\"stake_fields\":[\"name\",\"x\",\"y\",\"z\",\"spread\",\"t_s\"],\n\"stakes\":[\n"
+            out += stakes.map { s in
+                let sp = s.spread.map { String(format: "%.1f", $0 * 1000) } ?? "null"
+                let name = s.name.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "")
+                return "[\"\(name)\",\(mm(s.x)),\(mm(s.y)),\(mm(s.z)),\(sp),\(String(format: "%.1f", s.t))]"
+            }.joined(separator: ",\n")
             out += "\n],\n"
         }
 

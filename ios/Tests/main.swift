@@ -285,5 +285,39 @@ do {
     check(t2.timeIntervalSince(t0) < 0.4, "rafraîchissement < 400 ms sur Mac (l'app espace ses rafraîchissements au-delà)")
 }
 
+// MARK: - Piquets (0.4)
+do {
+    print("\n=== Piquets ===")
+    var obs: [StakeObservation] = []
+    check(Stakes.nextName(obs) == "A", "premier piquet = A")
+    obs.append(StakeObservation(name: "A", point: SIMD3(1, 0.001, -2), spread: 0.003, t: 2))
+    obs.append(StakeObservation(name: "B", point: SIMD3(7, -0.002, -2), spread: nil, t: 40))
+    check(Stakes.nextName(obs) == "C", "lettre suivante = C")
+    obs.append(StakeObservation(name: "A", point: SIMD3(1.004, 0.013, -2.003), spread: 0.004, t: 180))
+    let sums = Stakes.summary(obs)
+    check(sums.map(\.name) == ["A", "B"] && sums[0].count == 2 && sums[1].count == 1, "résumé : A (2 visées), B (1)")
+    check(abs(sums[0].driftY - 0.012) < 1e-4, "A revu : dérive verticale 12 mm")
+    var zc = ZeroCapture()
+    if case .hint(let h) = zc.add(nil, camera: .zero) { check(h.contains("ton point 0"), "consigne du 0 inchangée") }
+    zc.target = "la tête du piquet B"
+    if case .hint(let h) = zc.add(nil, camera: .zero) { check(h.contains("piquet B"), "consigne du piquet") }
+    let g = VoxelGrid(params: GridParams(cellSize: 0.05, layerHeight: 0.02))
+    for _ in 0..<4 { g.add(SIMD3<Float>(0.01, 0, 0.01)) }
+    let data = ScanExporter.scanJSON(metaData: Data("{}".utf8), grid: g, snapshot: g.snapshot(), trajectory: [], stakes: obs)
+    let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    check((json["version"] as? Int) == 3, "scan.json version 3")
+    let rows = json["stakes"] as? [[Any]] ?? []
+    check(rows.count == 3 && (rows.first?.first as? String) == "A" && rows[1][4] is NSNull,
+          "3 visées exportées (visée forcée → dispersion null)")
+    check(rows.count == 3 && (rows[2][2] as? Int) == 13, "hauteur exportée en mm entiers")
+    var m = ScanMeta(id: UUID(), name: "t", createdAt: Date(), durationSeconds: 1, grid: g.params,
+                     integration: IntegrationSettings(), pointCount: 1, voxelCount: 1, columnCount: 1, floorArea: 0,
+                     footprintLength: 0, footprintWidth: 0, referenceY: nil, floorMin: 0, floorMax: 0,
+                     floorLow: 0, floorHigh: 0, hasMesh: false, device: "t", appVersion: "t")
+    m.stakes = obs + [StakeObservation(name: "Z", point: SIMD3(.nan, 0, 0), spread: nil, t: 1)]
+    let clean = m.sanitized()
+    check(clean.stakes?.count == 3 && clean.stakeCount == 2, "meta : visée invalide écartée, 2 piquets")
+}
+
 print(failures == 0 ? "\nTOUS LES TESTS PASSENT" : "\n\(failures) ÉCHEC(S)")
 exit(failures == 0 ? 0 : 1)

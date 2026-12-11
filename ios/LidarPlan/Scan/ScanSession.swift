@@ -83,6 +83,12 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var zeroHint = "Vise ton point 0 avec la croix, à 30–60 cm"
     /// Contrôle de dérive en revisant le 0 : (écart vertical, écart à plat) en mètres.
     @Published private(set) var closure: SIMD2<Float>?
+    /// Visées de piquets (une entrée par visée ; un piquet revu apparaît plusieurs fois).
+    @Published private(set) var stakes: [StakeObservation] = []
+    /// Piquet en cours de visée (lettre), nil sinon. Le scan continue pendant la visée.
+    @Published private(set) var stakeTarget: String?
+    @Published private(set) var stakeProgress: Float = 0
+    @Published private(set) var stakeHint = ""
     @Published private(set) var recordingSeconds: TimeInterval = 0
     @Published private(set) var isSaving = false
     /// Vrai dès qu'on a appuyé sur « Terminer » : la session ARKit est arrêtée, on ne peut plus que (ré)enregistrer.
@@ -138,6 +144,9 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
     private var zeroMarker: Entity?
     private var zeroCapture = ZeroCapture()
     private var lastZeroSampleTime: TimeInterval = 0
+    private var stakeCapture = ZeroCapture()
+    private var lastStakeSampleTime: TimeInterval = 0
+    private var stakeMarkers: [String: Entity] = [:]
     /// Pose de la dernière image intégrée : une image prise sans bouger n'apporte rien, on la saute.
     private var lastIntegratedTransform: simd_float4x4?
 
@@ -361,6 +370,68 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    // MARK: - Piquets
+
+    /// Commence la visée d'un piquet : `nil` = nouveau piquet (prochaine lettre libre), sinon revoir ce piquet.
+    func startStake(_ name: String? = nil) {
+        guard !sessionEnded, !awaitingZero else { return }
+        let n = name ?? Stakes.nextName(stakes)
+        stakeCapture = ZeroCapture()
+        stakeCapture.target = "la tête du piquet \(n)"
+        stakeTarget = n
+        stakeProgress = 0
+        stakeHint = "Vise la tête du piquet \(n) avec la croix, à 30–60 cm"
+    }
+
+    func cancelStake() {
+        stakeTarget = nil
+        stakeCapture.reset()
+        stakeProgress = 0
+    }
+
+    /// Prend la visée tout de suite (au moins 5 mesures cohérentes, sinon la dernière visée, sans dispersion).
+    func captureStakeNow() {
+        guard stakeTarget != nil else { return }
+        if let step = stakeCapture.capture() {
+            applyStake(step)
+        } else if let p = aimPoint {
+            recordStake(p, spread: nil)
+        }
+    }
+
+    private func applyStake(_ step: ZeroCapture.Step) {
+        switch step {
+        case .hint(let h):
+            if stakeProgress != 0 { stakeProgress = 0 }
+            if stakeHint != h { stakeHint = h }
+        case .progress(let f, let h):
+            stakeProgress = f
+            if stakeHint != h { stakeHint = h }
+        case .captured(let p, let spread):
+            recordStake(p, spread: spread)
+        }
+    }
+
+    private func recordStake(_ p: SIMD3<Float>, spread: Float?) {
+        guard let n = stakeTarget else { return }
+        let o = StakeObservation(name: n, point: p, spread: spread, t: Float(recordedTime))
+        let again = stakes.contains { $0.name == n }
+        stakes.append(o)
+        if stakeMarkers[n] == nil {
+            let m = makeStakeMarker()
+            m.position = p
+            anchor.addChild(m)
+            stakeMarkers[n] = m
+        }
+        stakeTarget = nil
+        stakeCapture.reset()
+        stakeProgress = 0
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        let rel = referencePoint.map { String(format: " · %+.1f cm / 0", (p.y - $0.y) * 100) } ?? ""
+        let sp = spread.map { String(format: " · dispersion %.1f mm", $0 * 1000) } ?? " · visée forcée"
+        Diag.shared.log("piquet \(n)\(again ? " revu" : "") à \(Int(recordedTime)) s\(rel)\(sp)")
+    }
+
     /// En fin de scan, viser à nouveau le point 0 mesure la dérive accumulée.
     private func noteClosure(_ p: SIMD3<Float>?) {
         guard let p, let ref = referencePoint, isRecording, recordedTime > 20 else { return }
@@ -434,6 +505,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
 
         let wantAim = ts - lastAimTime > 0.25
         let wantZero = awaitingZero && trackingNormal && ts - lastZeroSampleTime >= 1.0 / 15
+        let wantStake = stakeTarget != nil && trackingNormal && ts - lastStakeSampleTime >= 1.0 / 15
         var wantIntegration = isRecording && trackingNormal && !integrating && ts - lastIntegrationTime >= integrationInterval
         // Image prise sans bouger (< 1 cm, < 1°) : elle n'apporte presque rien, on économise la batterie.
         if wantIntegration, let last = lastIntegratedTransform, ts - lastIntegrationTime < 0.5 {
@@ -443,14 +515,14 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
                                 SIMD3(last.columns.2.x, last.columns.2.y, last.columns.2.z))
             if dp < 0.01 && cosA > 0.99985 { wantIntegration = false }
         }
-        guard wantAim || wantZero || wantIntegration else { return }
+        guard wantAim || wantZero || wantStake || wantIntegration else { return }
         guard let depthFrame = DepthFrame(frame: frame) else {
             windowDepthMissing += 1
             if windowDepthMissing == 1 { depthText = DepthFrame.status(of: frame) }
             return
         }
 
-        if wantAim || wantZero {
+        if wantAim || wantZero || wantStake {
             let p = DepthIntegrator.centerPoint(depthFrame)
             if p == nil { windowAimMissing += 1 }
             if wantAim {
@@ -461,6 +533,10 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
             if wantZero {
                 lastZeroSampleTime = ts
                 apply(zeroCapture.add(p, camera: SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)))
+            }
+            if wantStake {
+                lastStakeSampleTime = ts
+                applyStake(stakeCapture.add(p, camera: SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)))
             }
         }
 
@@ -654,6 +730,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
         let referenceMode = self.referenceMode
         let referenceSpread = self.referenceSpread
         let closure = self.closure
+        let stakes = self.stakes
         let duration = self.recordedTime
         let created = self.startDate
         let name = settings.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -677,6 +754,7 @@ final class ScanSession: NSObject, ObservableObject, ARSessionDelegate {
             meta.referenceSpread = referenceSpread
             meta.closureDY = closure?.x
             meta.closureDH = closure?.y
+            meta.stakes = stakes.isEmpty ? nil : stakes
             let result: Result<ScanMeta, Error>
             do {
                 let written = try ScanExporter.write(meta: meta, grid: grid, walls: walls, snapshot: snap,

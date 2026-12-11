@@ -9,6 +9,8 @@
 //   BENCH_TALUS=20   parois de la fouille en talus (degrés depuis la verticale, le trou se resserre vers le fond)
 //   BENCH_RUGO=0.03  parois en terre rugueuse (amplitude en m, bosses douces de ~20-40 cm)
 //   BENCH_DRIFT=0.03 dérive du suivi ARKit (m, croît linéairement jusqu'à la fin du scan)
+//   BENCH_PIQUETS=1  4 piquets visés aux angles de la fouille (têtes au niveau du sol), A revu à la fin,
+//                    et plan.json à côté de scan.json (distances au ruban simulées à ±2 mm)
 import Foundation
 import simd
 
@@ -16,9 +18,10 @@ let env = ProcessInfo.processInfo.environment
 let talusDeg = Float(env["BENCH_TALUS"] ?? "") ?? 0
 let benchRugo = Float(env["BENCH_RUGO"] ?? "") ?? 0
 let drift = Float(env["BENCH_DRIFT"] ?? "") ?? 0
+let benchStakes = env["BENCH_PIQUETS"] == "1"
 if let v = Float(env["BENCH_WALL_NY"] ?? "") { DepthIntegrator.wallNormalMaxY = v }
 let scenario = (talusDeg > 0 ? "-talus\(Int(talusDeg))" : "") + (benchRugo > 0 ? "-rugo\(Int((benchRugo * 100).rounded()))cm" : "")
-    + (drift > 0 ? "-derive\(Int((drift * 100).rounded()))cm" : "")
+    + (drift > 0 ? "-derive\(Int((drift * 100).rounded()))cm" : "") + (benchStakes ? "-piquets" : "")
 
 struct Room {
     let rx0: Float = -5, rx1: Float = 5, rz0: Float = -8, rz1: Float = 0, wallH: Float = 2.5
@@ -462,10 +465,37 @@ var meta = ScanMeta(id: UUID(), name: "Pièce 80 m² simulée \(Int(cell * 100))
                     floorLow: snap.floorLow, floorHigh: snap.floorHigh, hasMesh: false, device: "banc d'essai", appVersion: "bench")
 meta.referencePoint = [zeroPoint.x, reference, zeroPoint.z]
 meta.referenceMode = "depart"
+// Piquets : têtes au niveau du sol (y = 0) à 30 cm des angles de la fouille, visés à différents moments du
+// parcours (la dérive du moment s'applique), A revu à la fin. Bruit de visée : 2 mm en hauteur, 8 mm à plat.
+let stakeTruth: [(String, SIMD3<Float>)] = [("A", SIMD3(-3.3, 0, -2.05)), ("B", SIMD3(3.3, 0, -2.05)),
+                                            ("C", SIMD3(3.3, 0, -5.95)), ("D", SIMD3(-3.3, 0, -5.95))]
+var stakeRng = Rng(s: 42)
+if benchStakes {
+    let duration = Float(poses.count) / 20
+    meta.stakes = [("A", Float(0.02)), ("B", 0.3), ("C", 0.55), ("D", 0.8), ("A", 0.98)].map { n, f in
+        let p = stakeTruth.first { $0.0 == n }!.1
+        let off = drift > 0 ? simd_normalize(SIMD3<Float>(0.8, 0.3, 0.5)) * drift * f : SIMD3<Float>(repeating: 0)
+        let noise = SIMD3<Float>(stakeRng.gauss() * 0.008, stakeRng.gauss() * 0.002, stakeRng.gauss() * 0.008)
+        return StakeObservation(name: n, point: p + off + noise, spread: 0.003, t: f * duration)
+    }
+}
 let e0 = Date()
 do {
     try? FileManager.default.removeItem(at: folder)
     try ScanExporter.write(meta: meta, grid: grid, walls: wallGrid, snapshot: snap, trajectory: traj, mesh: nil, to: folder)
+    if benchStakes {
+        var dist: [String: NSDecimalNumber] = [:]
+        for (a, b) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "A"), ("A", "C"), ("B", "D")] {
+            let pa = stakeTruth.first { $0.0 == a }!.1, pb = stakeTruth.first { $0.0 == b }!.1
+            let d = simd_length(SIMD2(pa.x - pb.x, pa.z - pb.z)) + stakeRng.gauss() * 0.002
+            dist["\(a)-\(b)"] = NSDecimalNumber(string: String(format: "%.3f", d))
+        }
+        let plan: [String: Any] = ["piquets": ["tetes_au_niveau_du_0": true,
+                                               "convention": "centre de la tête (banc d'essai)",
+                                               "distances_m": dist]]
+        try JSONSerialization.data(withJSONObject: plan, options: [.prettyPrinted, .sortedKeys])
+            .write(to: folder.appendingPathComponent("plan.json"))
+    }
     let ms = Date().timeIntervalSince(e0) * 1000
     let files = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
     let sizes = try files.map { f -> String in

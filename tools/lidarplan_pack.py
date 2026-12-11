@@ -117,6 +117,24 @@ def summary(scan, meta, cible):
                    + (" — dérive > 1 cm : cotes à vérifier au mètre ruban" if max(abs(m['closureDY']), dh) > 0.01 else ""))
     elif m.get("referenceY") is not None:
         out.append("Contrôle du 0 en fin de scan : non fait — dérive inconnue, cotes à vérifier au mètre ruban")
+    if scan.get("stakes"):
+        # Piquets (format 3) : une ligne par visée [nom, x, y, z, dispersion, t_s], en mm.
+        S = scan["stake_fields"]
+        si = {n: S.index(n) for n in S}
+        par_nom = {}
+        for r in scan["stakes"]:
+            par_nom.setdefault(r[si["name"]], []).append(r)
+        parts = []
+        for nom, obs in par_nom.items():
+            t = nom
+            if m.get("referenceY") is not None:
+                t += f" {(obs[-1][si['y']] / 1000 - m['referenceY']) * 100:+.1f} cm"
+            if len(obs) > 1:
+                d = sum((obs[-1][si[k]] - obs[0][si[k]]) ** 2 for k in ("x", "y", "z")) ** 0.5
+                t += f" (revu : {d:.0f} mm)"
+            parts.append(t)
+        out.append(f"Piquets visés ({len(par_nom)})" + (" — hauteur lue par rapport au 0" if m.get("referenceY") is not None else "")
+                   + " : " + " · ".join(parts))
     if hi - lo >= 0.3:
         # Même règle que la visionneuse : cases douteuses écartées (sol à > 15 cm de la médiane des voisines),
         # cases de paroi comptées pour moitié.
@@ -162,7 +180,7 @@ def main():
             stamp = datetime.now().strftime("%Y%m%d-%H%M")
         dest = args.out / f"{stamp}-{slug(m.get('name', 'scan'))}"
         dest.mkdir(parents=True, exist_ok=True)
-        for name in ("scan.json", "meta.json", "preview.png", "floor.csv", "points.ply", "mesh.obj"):
+        for name in ("scan.json", "meta.json", "plan.json", "preview.png", "floor.csv", "points.ply", "mesh.obj"):
             if (folder / name).exists():
                 shutil.copy2(folder / name, dest / name)
         if src.suffix.lower() == ".zip":

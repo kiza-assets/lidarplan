@@ -21,6 +21,8 @@ struct ZeroCapture {
     }
 
     private(set) var samples: [SIMD3<Float>] = []
+    /// Ce qu'on vise, pour les consignes (« ton point 0 », « le piquet B »).
+    var target = "ton point 0"
 
     mutating func reset() { samples.removeAll() }
 
@@ -28,7 +30,7 @@ struct ZeroCapture {
     mutating func add(_ p: SIMD3<Float>?, camera: SIMD3<Float>) -> Step {
         guard let p else {
             reset()
-            return .hint("Vise ton point 0 avec la croix, à 30–60 cm")
+            return .hint("Vise \(target) avec la croix, à 30–60 cm")
         }
         let dist = simd_length(p - camera)
         if dist > Self.maxDistance { reset(); return .hint("Rapproche-toi : \(Self.metres(dist)) m (idéal 30–60 cm)") }

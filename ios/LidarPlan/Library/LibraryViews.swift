@@ -223,6 +223,12 @@ struct ScanDetailView: View {
                 if let area = meta.wallArea, let cell = meta.wallCell {
                     row("Murs et parois captés", "\(fr(area, 1)) m² (cases de \(Int((cell * 100).rounded())) cm)")
                 }
+                if let st = meta.stakes, !st.isEmpty {
+                    let sums = Stakes.summary(st)
+                    let worst = sums.filter { $0.count > 1 }.map(\.drift).max()
+                    row("Piquets visés", "\(sums.count) (\(sums.map(\.name).joined(separator: ", ")))"
+                        + (worst.map { " · revus : écart max \(Int(($0 * 1000).rounded())) mm" } ?? ""))
+                }
             }
             Section("Enregistrement") {
                 row("Date", meta.createdAt.formatted(date: .long, time: .shortened))

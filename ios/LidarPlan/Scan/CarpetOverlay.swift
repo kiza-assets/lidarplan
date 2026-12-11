@@ -41,6 +41,19 @@ extension CarpetMeshData {
     }
 }
 
+/// Piquet visé : boule et mât jaunes de 40 cm (le 0 est rouge).
+@MainActor
+func makeStakeMarker() -> Entity {
+    let root = Entity()
+    let yellow = UnlitMaterial(color: .systemYellow)
+    let ball = ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [yellow])
+    let pole = ModelEntity(mesh: .generateBox(size: SIMD3<Float>(0.005, 0.40, 0.005)), materials: [yellow])
+    pole.position = SIMD3<Float>(0, 0.20, 0)
+    root.addChild(ball)
+    root.addChild(pole)
+    return root
+}
+
 /// Repère du point 0 en réalité augmentée : une bille rouge et un fin mât de 30 cm pour le retrouver de loin.
 @MainActor
 func makeZeroMarker() -> Entity {

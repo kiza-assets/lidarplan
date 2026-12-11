@@ -1,4 +1,4 @@
-# LidarPlan — métré LiDAR à l'iPhone (bêta 0.3)
+# LidarPlan — métré LiDAR à l'iPhone (bêta 0.4)
 
 App iPhone qui scanne au LiDAR un sol, une fouille ou une pièce et en fait **un plan à l'échelle** :
 au lieu de garder des millions de points, chaque case de **10 cm** (ou 7 / 5 cm) garde le nombre de
@@ -8,6 +8,9 @@ précises au centimètre, même en maille de 10 cm. Le plan se dessine **en dire
 Depuis la 0.3, les **murs et les parois de la fouille** (surfaces raides) sont aussi gardés dans une grille fine
 de **2 cm**, avec leur orientation, pour analyser leur vraie forme : une paroi creusée dans la terre n'est jamais
 droite (biseau, bosses), et l'app ne la suppose pas plane.
+Depuis la 0.4, on peut **viser des piquets** pendant le scan. Leurs distances mesurées au ruban servent de
+**contrôle** du plan, paire par paire, et la visionneuse affiche la dérive réellement observée. Le plan n'est
+**pas recalé** dessus (voir « Piquets (0.4) »).
 
 ```
 iPhone (scan + mini-carte + tapis AR)  →  .zip (AirDrop)  →  ordinateur  →  visionneuse (page web)
@@ -29,6 +32,7 @@ iPhone (scan + mini-carte + tapis AR)  →  .zip (AirDrop)  →  ordinateur  →
 | Fichiers : scan.json, points.ply, mesh.obj (murs/portes/fenêtres), floor.csv, preview.png | Vue 3D des cases et du trajet de l'iPhone |
 | **0.3** : murs et parois captés en cases de 2 cm ; **tapis bleu sur les murs** en AR (clair = à repasser) ; surface de murs captée | **0.3** : voir « Murs et parois (0.3) » ci-dessous |
 | **0.3** : en appuyant sur « Terminer », rappel de reviser le 0 pour mesurer la dérive ; alerte si elle dépasse 1 cm | |
+| **0.4** : bouton « Piquet » : viser la tête de chaque piquet (A, B, C…) ; hauteur lue par rapport au 0 ; « Revoir le piquet A » mesure la dérive | **0.4** : carte « Piquets » (ruban contre LiDAR, dérive observée), ouvertures lues dans `plan.json`, volume de gravier en fourchette — voir « Piquets (0.4) » |
 
 Démo de la visionneuse : `samples/viewer-demo/` (fouille simulée 3,30 × 6,00 m) — servir le dossier
 (`python3 -m http.server` dedans) puis ouvrir http://localhost:8000.
@@ -134,6 +138,82 @@ fouille en 2 cm, descendre dans le trou ou se pencher au bord : le tapis bleu mo
 PROSPECTIF : coût réel sur iPhone et justesse sur une vraie fouille à mesurer. La ligne « Diag » donne les images
 intégrées par seconde. Comparer une cote du plan au mètre ruban.
 
+## Piquets (0.4)
+
+Deux scans réels d'une salle de bain ont dérivé de **2,8 cm puis 4,3 cm en hauteur**, mesurés en revisant le 0.
+Sur un long scan de la fouille, la dérive doit donc être **mesurée**, pas supposée nulle.
+
+**Sur le terrain**
+- 3 ou 4 piquets aux angles de la fouille, en dehors de la zone à creuser.
+- Une **plaquette** sur chaque tête :
+  - environ 10 × 10 cm, dure, mate, de couleur vive ;
+  - une vis au centre, qui sert à la fois de cible pour la croix et de point de départ du ruban ;
+  - la même épaisseur sur chaque piquet.
+- Si possible, les têtes réglées **au même niveau** au laser (le niveau du 0). Prendre le 0 sur la plaquette A.
+- Au ruban, les 4 côtés **et** les 2 diagonales, de vis à vis :
+  - le ruban tendu, le long des bords, jamais en travers de la fouille : la flèche d'un ruban tendu sur 10 m
+    peut ajouter plusieurs centimètres ;
+  - les diagonales donnent une mesure de trop, qui sert de contrôle.
+
+**Dans l'app**
+- Bouton **Piquet** : la croix sur la vis, à 30–60 cm. La visée se prend toute seule en une seconde, comme le 0,
+  et le scan continue pendant ce temps.
+- Repère jaune en AR. La ligne « Piquets (cm / 0) » donne la hauteur lue de chaque tête.
+- **Revoir le piquet A** à la fin (menu du bouton) : l'écart entre les deux visées mesure la dérive.
+
+**Dans la visionneuse**
+- Un fichier `plan.json`, posé à côté de `scan.json`, donne les distances au ruban et les ouvertures :
+  ```json
+  { "piquets": { "tetes_au_niveau_du_0": true, "convention": "vis au centre de la plaquette",
+                 "distances_m": { "A-B": 6.600, "B-C": 3.898, "C-D": 6.596, "D-A": 3.898, "A-C": 7.666, "B-D": 7.670 } },
+    "ouvertures": [ { "nom": "Porte d'entrée 1", "type": "porte", "a": [1.20, -0.35], "b": [2.10, -0.35],
+                      "bas_m": 0.0, "haut_m": 2.05 } ] }
+  ```
+  Les coordonnées des ouvertures sont en mètres, dans le repère du scan. Par convention, leurs hauteurs sont
+  relatives au 0. Ouvertures et piquets se montrent sur le plan avec le bouton « Piquets ».
+- Les distances peuvent aussi se saisir dans la carte **Piquets**.
+- Pour chaque paire : ruban, LiDAR, écart. L'échelle LiDAR/ruban est la médiane des rapports. Une paire est
+  marquée ⚠ quand |LiDAR − échelle × ruban| dépasse 2 cm et trois fois l'écart médian des autres paires
+  (MAD). Il faut au moins 3 paires. C'est la **paire à contrôler** : l'écart peut venir du ruban comme de la
+  dérive du LiDAR.
+- L'**échelle LiDAR/ruban** est affichée, **non appliquée**.
+- **Incertitude des cotes = dérive observée**, la plus grande valeur parmi :
+  - le contrôle du 0, vertical ou à plat ;
+  - les piquets revus ;
+  - la hauteur lue des têtes, si elles sont au niveau du 0.
+
+  Elle vaut au moins 1 cm dès qu'un contrôle existe. Le bandeau de la carte « Fouille et parois » dit d'où elle
+  vient. Le volume de gravier est donné **± (incertitude × surface)**.
+- Les ouvertures (portes, fenêtres) ne sont **pas détectées automatiquement** : un meuble devant un mur ou une
+  zone non vue font de faux trous, une vitre est instable. Elles sont relevées avec l'outil Mesurer et
+  écrites dans `plan.json`, puis dessinées sur le plan et dans les exports (calques PIQUETS et OUVERTURES).
+
+**Pourquoi le plan n'est pas recalé sur les piquets**
+- La dérive du suivi dépend du **temps**, pas de l'endroit.
+- Une correction tirée des piquets et appliquée à tout le scan déplacerait aussi des zones vues tôt, qui
+  étaient justes.
+- Avec 3 piquets, un tel recalage passe exactement par eux et ne prouve rien.
+- PROSPECTIF : correction par le temps (dérive interpolée entre deux visées datées), si le banc montre
+  qu'elle réduit le pire écart sur des zones non utilisées pour la calculer.
+
+**Vérifié avant livraison (banc Mac et node, sans iPhone)**
+- Tests du moteur : visée, nommage A, B, C…, export `scan.json` version 3. Une visée invalide est écartée.
+- Banc 80 m², 3 cm de dérive, 4 piquets plus A revu, bruit de visée simulé de 8 mm à plat :
+  - têtes lues à +3 à +6 mm du 0 ;
+  - écarts ruban/LiDAR de −1,8 à +1,3 cm ;
+  - **A revu : 14 mm, pour environ 29 mm de vraie dérive entre ses deux visées.**
+
+  Une seule revisée peut donc **sous-estimer** la dérive. Dans le banc en biseau de 20°, sans dérive, le bruit de
+  visée seul a donné 19 mm. Ces deux chiffres viennent d'un seul tirage du bruit simulé (le même dans les deux
+  bancs) : ils montrent que c'est possible, pas à quelle fréquence. L'incertitude affichée est un ordre de
+  grandeur, pas une garantie.
+- Node, sur des données synthétiques :
+  - une distance au ruban fausse de +5 cm (A-C), ou de −3 cm (B-D), est la seule marquée ;
+  - les calques PIQUETS et OUVERTURES sont présents dans le DXF et le SVG ;
+  - un scan version 2 sans piquet donne le même résultat qu'avant.
+- PROSPECTIF : le bruit réel de visée d'une plaquette sur l'iPhone, et la mise en page de la carte dans un vrai
+  navigateur, ne sont pas encore vérifiés.
+
 ## Installer l'app sur l'iPhone
 
 Il faut un iPhone **Pro** (12 Pro ou plus récent : LiDAR). Sur le Mac : Xcode 16.4 installé, Apple ID ajouté
@@ -191,6 +271,8 @@ sol d'une pièce plate lu à ±5 mm, contrôle du 0 à ±1 cm, aucun mur dédoub
 - Maille 5 cm possible : sur le banc 80 m² (Mac M2 Pro), le calcul prend ~1 % du budget par image, et le premier
   essai réel en 5 cm reçoit 60 images/s et en intègre ~17,5 sur l'iPhone. PROSPECTIF : à confirmer sur 80 m² réels.
 - Faire des boucles qui repassent par des zones déjà vues (ARKit corrige alors sa dérive), finir sur le 0.
+- 0.4 : viser chaque piquet en passant, puis revoir A et le 0 à la fin. Donner les distances au ruban dans
+  `plan.json` ou dans la carte « Piquets » de la visionneuse.
 - Faire le tour du trou à ~1 m du bord, iPhone vers le fond, puis descendre dedans et balayer le fond par bandes.
 - Dans la visionneuse : zone « Sol sous un seuil » (le trou se sélectionne tout seul), niveau cible = dessus du
   gravier par rapport au 0 (ex. −1,05 m), densité du gravier, marge → volume et tonnage.
@@ -201,7 +283,8 @@ sol d'une pièce plate lu à ±5 mm, contrôle du 0 à ±1 cm, aucun mur dédoub
 ## Limites connues (bêta)
 
 - **Dérive** : sur un long parcours, le suivi de l'iPhone dérive (des développeurs signalent une dérive accrue
-  sous iOS 26.4+ sur les iPhone à LiDAR — non vérifié). Préférer des scans courts et revenir au point de départ.
+  sous iOS 26.4+ sur les iPhone à LiDAR — non vérifié). Revenir au point de départ, et viser des piquets pour
+  la mesurer (0.4). Les piquets contrôlent le plan, ils ne le recalent pas.
 - **Chaque scan a son propre repère** : on ne fusionne pas encore deux scans.
 - **Murs (0.3)** : une seule face est vue, donc pas d'épaisseur de mur. Pas de détection des portes et fenêtres
   (un miroir ou une vitre trompent le LiDAR). Les parois vues à plus de 2,5 m ne sont pas dans la grille de 2 cm.
@@ -226,6 +309,7 @@ ios/Tests/main.swift            test sur fouille simulée :  swiftc -O LidarPlan
 ios/Tests/typecheck.sh          compilation complète sans Xcode (SDK iOS des Command Line Tools)
 ios/Bench/main.swift            banc 80 m² (performances + justesse) : swiftc -O LidarPlan/Core/*.swift Bench/main.swift -o /tmp/b && /tmp/b [sortie] [maille] [murs]
                                 scénarios : BENCH_TALUS=20 (parois en biseau, degrés) BENCH_RUGO=0.03 (terre bosselée, m) BENCH_DRIFT=0.03 (dérive, m)
+                                BENCH_PIQUETS=1 (4 piquets visés + plan.json avec les distances au ruban simulées)
 ios/installer-iphone.sh         compile, signe et installe sur l'iPhone branché (à lancer dans le Terminal du Mac)
 viewer/index.html               visionneuse (artefact) : charge scan.json posé à côté, ou un .zip
 tools/test_walls.mjs            test de l'analyse des parois (bloc BEGIN/END WALLS de la visionneuse) : node tools/test_walls.mjs [scan.json…]
@@ -233,7 +317,7 @@ tools/lidarplan_pack.py         range un scan avec sa visionneuse + résumé chi
 samples/                        fouille simulée et démo de la visionneuse
 ```
 
-## Format `scan.json` (version 2 depuis la 0.3 ; la visionneuse lit aussi la version 1)
+## Format `scan.json` (version 3 depuis la 0.4 ; la visionneuse lit aussi les versions 1 et 2)
 
 Unités : **millimètres entiers**. Repère ARKit : `y` vertical vers le haut (gravité), `x` et `z` horizontaux,
 origine = position de l'iPhone au début du scan.
@@ -253,3 +337,8 @@ origine = position de l'iPhone au début du scan.
   orientation horizontale moyenne, tournée vers l'endroit d'où l'iPhone l'a vue. Dans `meta` : `wallCell` (m),
   `wallCellCount`, `wallArea` (m², tuiles de 5 cm). Les pentes plus douces (biseau, éboulis) restent décrites
   par les `voxels`.
+- **version 3** — `stakes` : `[nom, x, y, z, dispersion, t_s]` (champs dans `stake_fields`). Une ligne par visée
+  de piquet ; un piquet revu apparaît plusieurs fois, dans l'ordre du temps. `dispersion` est l'écart 10–90 % des
+  hauteurs de la série, en mm, ou `null` si la visée a été prise avec moins de 5 mesures cohérentes
+  (« Prendre maintenant »). `t_s` est le temps d'enregistrement, en
+  secondes. Dans `meta` : `stakes` (les mêmes visées, en m) et `stakeCount`.
