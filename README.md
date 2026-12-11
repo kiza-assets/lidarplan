@@ -314,6 +314,7 @@ ios/installer-iphone.sh         compile, signe et installe sur l'iPhone branché
 viewer/index.html               visionneuse (artefact) : charge scan.json posé à côté, ou un .zip
 tools/test_walls.mjs            test de l'analyse des parois (bloc BEGIN/END WALLS de la visionneuse) : node tools/test_walls.mjs [scan.json…]
 tools/lidarplan_pack.py         range un scan avec sa visionneuse + résumé chiffré (Python standard)
+tools/icone/icone.swift         dessine l'icône de l'app (Assets.xcassets/AppIcon) avec CoreGraphics, sur un Mac
 samples/                        fouille simulée et démo de la visionneuse
 ```
 
